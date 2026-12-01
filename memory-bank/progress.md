@@ -45,3 +45,40 @@
   `memory-bank/activeContext.md` §4–§5 (next steps + copy-paste commands).
 - Re-run any probe with: `bash scripts/diagnostics/probe_inventory.sh`.
 - **No PBS job has been submitted yet** — the pipeline is still pre-Stage-1-pilot.
+
+---
+
+## Git state
+
+| Item | Value |
+|---|---|
+| Branch | `main` (unborn-branch default was already `main`) |
+| Initial commit | `74c47e1` — *chore: scaffold rDNA project, memory bank, and validated andro toolchain* (15 files, 1,354 insertions) |
+| Author | `Patrik Chupac <chupacpatrik23@gmail.com>` |
+| Tracked content | `.clineignore`, `.gitignore`, `README.md`, `memory-bank/*.md` (5), `src/{__init__,config}.py`, `scripts/diagnostics/*` (5) |
+| Deliberately excluded | `.envs/` (344 MB venv), `results/`, `logs/`, `tmp/`, all `*.fa*`, `*.bed`, `*.paf`, `*.png` |
+| `.git` size | 77 KB — lightweight, no sequence data ever enters history |
+
+### Push status: **deferred (user decision, 2026-12-01)**
+No remote is configured yet, so the commit is **local only**. Verified at the time:
+outbound SSH to `github.com`/`gitlab.com` works, but the cluster key
+`SHA256:zYoZPrZsn3JVXsxkm5q8jRXMC/tP13dYFgwLUBXOaw` is **not registered** on either account;
+no `gh` CLI, no `GITHUB_TOKEN`, no credential helper, no Composio GitHub connection.
+
+To publish later, pick one:
+
+```bash
+cd /storage/brno2/home/patrik-chupac/PV269/Project
+
+# (a) SSH — after adding the key above to the account and creating the repo
+git remote add origin git@github.com:<username>/<repo>.git
+git push -u origin main
+
+# (b) HTTPS — with a Personal Access Token (do not store the token in the repo)
+git remote add origin https://github.com/<username>/<repo>.git
+git push -u origin main     # prompts for username + PAT as password
+```
+
+> Reminder for the future: keep `git add -A` safe by never relaxing `.gitignore` — the venv alone
+> would add ~344 MB and raw assemblies would be catastrophic.
+
