@@ -1,0 +1,81 @@
+# ============================================================================
+# .gitignore — keep the repository lightweight and sequence-data free.
+# Mirrors .clineignore (which shields the LLM context) but is what git obeys.
+# ============================================================================
+
+# ---- Raw sequence data -----------------------------------------------------
+*.fa
+*.fasta
+*.fna
+*.fas
+*.ffn
+*.fa.gz
+*.fasta.gz
+*.fna.gz
+*.fai
+*.gzi
+*.fq
+*.fq.gz
+*.fastq
+*.fastq.gz
+
+# ---- Alignments / variants -------------------------------------------------
+*.bam
+*.bam.bai
+*.sam
+*.cram
+*.crai
+*.paf
+*.vcf
+*.vcf.gz
+*.bcf
+*.gfa
+*.2bit
+*.og
+
+# ---- andro annotation output ----------------------------------------------
+*.bed
+*.bed.gz
+*.gff
+*.gff3
+*.gff3.gz
+
+# ---- Generated artefacts ---------------------------------------------------
+results/
+logs/
+tmp/
+scratch/
+plots/
+*.dotplot*
+*.png
+*.pdf
+*.svg
+core.*
+*.o
+*.out
+*.e[0-9]*
+*.o[0-9]*
+
+# ---- Environments (andro venv is ~344 MB; recreate with pip) --------------
+.envs/
+.venv/
+venv/
+env/
+
+# ---- Caches ----------------------------------------------------------------
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---- OS / editor -----------------------------------------------------------
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/
+
+# ---- Large data directories (never commit) --------------------------------
+data/

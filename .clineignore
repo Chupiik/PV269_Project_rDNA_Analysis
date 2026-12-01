@@ -1,0 +1,74 @@
+# ============================================================
+# .clineignore -- keep large bioinformatics artifacts out of the
+# LLM context window (sequence data, alignments, variants, logs).
+# Only small text sources (scripts/, src/, notebooks/, memory-bank/)
+# and small summary tables should ever be read.
+# ============================================================
+
+# --- Raw sequence data --------------------------------------
+*.fa
+*.fasta
+*.fna
+*.fas
+*.ffn
+*.fa.gz
+*.fasta.gz
+*.fna.gz
+*.fai
+*.fq
+*.fq.gz
+*.fastq
+*.fastq.gz
+
+# --- Alignments / variant calls -----------------------------
+*.bam
+*.bam.bai
+*.sam
+*.cram
+*.crai
+*.paf
+*.vcf
+*.vcf.gz
+*.bcf
+*.gfa
+*.2bit
+
+# --- rDNA annotation output (parsed by scripts, not by the LLM)
+*.bed
+*.bed.gz
+*.gff
+*.gff3
+
+# --- Generated / heavy directories ---------------------------
+results/
+data/
+logs/
+tmp/
+scratch/
+
+# --- Project-local virtualenvs (andro==0.3 lives here) -------
+.envs/
+.venv/
+venv/
+
+# --- Dotplots / rendered smoke-test artefacts ---------------
+plots/
+*.dotplot*
+
+# --- Python / notebook caches --------------------------------
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+.mypy_cache/
+
+# --- Misc -----------------------------------------------
+*.png
+*.pdf
+*.svg
+*.dotplot.png
+*.png.gz
+core.*
+*.o
+*.e[0-9]*
+*.out
