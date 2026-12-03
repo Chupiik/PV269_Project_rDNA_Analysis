@@ -148,6 +148,20 @@ ITU 3, MXL 2, **ASL 1**, **MKK 1**, `N/A` 4.
 - ⇒ chromosome identity for chr13/14/15/21/22 **must** be recovered by `minimap2 -x asm5` against T2T-CHM13
   (`assembly/chm13v2.0_maskedY_rCRS.fa.PanSN.fa.gz`, PanSN headers).
 
+## 4.5 Performance model & coordinate rules (measured 2026-12-03)
+| Item | Value |
+|---|---|
+| `andro` cost | **t ≈ 5 s + 76.5 s per Mb** (44.8 kb→8.4 s, 134 kb→15.4 s, 538 kb→46.2 s; linear over a 12× range) |
+| 3.03 Gbp haplotype | ≈ **65 h per strand pass**, ≈130 h for both → **never annotate a whole assembly** |
+| full HPRC (462 haps) | ≈60,000 CPU-hours for both passes |
+| bgzf random access | middle 194 kb contig in **0.17 s**; 251 Mb contig in 1.3 s (`samtools faidx` + `.gzi`) |
+| minimap2 screen | 3.03 Gbp vs 45 kb rDNA ref; ~0.09 s for 0.27 Mb in the dry run |
+| `samtools faidx -r` | region-file mode supported (use it; avoids argv limits with many windows) |
+
+**Rule 1 (RC→forward):** `fwd_start = L - rc_end`, `fwd_end = L - rc_start`, `L` from `.fai`.
+**Rule 2 (unit length):** internal `unit_len[i] = start[i+1] - start[i]`; `end - start` valid only for the final unit.
+**Rule 2b (critical):** after Rule 1 the extended `RDNA` interval becomes the one with the *smallest* start, so naive start spacing on RC data is wrong (`[72601, 44838, 17075]` instead of `[44838, 44838]`). **Measure spacing on `45S` anchor starts** — correct in both orientations. Implemented in `src/coords.py` (`anchor_spacings`, `rc_interval_to_forward`, `unit_lengths`).
+
 ## 5. Safe vs. forbidden commands for the agent
 | ✅ Safe (read-only / tiny) | ❌ Forbidden |
 |---|---|

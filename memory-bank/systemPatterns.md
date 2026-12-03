@@ -72,6 +72,59 @@ No tool is global on the cluster except standard utils. Resolve in this order an
 3. Run `andro` on its **reverse complement** → hits map back to `strand = "-"`.
 4. Merge, de-duplicate overlaps, keep a `strand` column in `units_master.tsv`.
 
+### 3.3b MANDATORY coordinate rules for Stage 3/4 (verified, not theoretical)
+Encoded in `src/coords.py` (with self-tests). Both were validated end-to-end on
+synthetic 3-unit arrays in `scripts/diagnostics/test_pilot_dryrun.sh`.
+
+**Rule 1 — RC → forward coordinate conversion.** `ando` runs on the
+reverse-complemented FASTA produce coordinates in the RC frame. Convert with the
+contig length `L` from the assembly `.fai`:
+
+```
+fwd_start = L - rc_end
+fwd_end   = L - rc_start
+```
+
+`revcomp_fasta()` preserves contig names *and order*, so the mapping is exact.
+
+**Rule 2 — true tandem unit length.** In a tandem array `ando` truncates internal
+`RDNA` intervals at the end of `45S` and stretches `end` through the IGS only for
+the final unit (smoke test: `0–17,075 / 44,838–61,913 / 89,676–134,514`).
+Therefore `end - start` is only valid for the **final** unit; for internal units:
+
+```
+unit_len[i] = start[i + 1] - start[i]
+```
+
+**Rule 2b — measure spacing on `45S` anchors, NOT on `RDNA` starts.** The
+extension always happens at the array edge *of the annotated frame*. After Rule 1
+the mirrored array is traversed in the opposite direction, so the stretched
+interval becomes the one with the **smallest** start. Measured on the same array:
+the RC pass returns `0–44,838 / 72,601–89,676 / 117,439–134,514`, which converts
+to forward coordinates unchanged — naive start spacing there is
+`[72,601, 44,838, 17,075]` (**wrong**). The `45S` interval is precisely bounded in
+both orientations (converted starts `27,763 / 72,601 / 117,439`) and yields
+`[44,838, 44,838]` (**correct**).
+
+> ⇒ CNV unit ordering and spacing must use `45S` anchor starts
+> (`coords.anchor_spacings`). `RDNA` intervals are trustworthy only for the edge
+> unit of the pass that produced them.
+
+### 3.3c Cost-driven design: screen before you annotate
+`andro` costs ≈ **5 s + 76.5 s per Mb** (measured: 44.8 kb→8.4 s, 134 kb→15.4 s,
+538 kb→46.2 s). A 3.03 Gbp haplotype therefore needs **~65 h per strand pass**
+(~130 h for both) — 10× over a 6 h walltime, ~60,000 CPU-hours for 462 haplotypes.
+Hence the pipeline **never annotates a whole assembly**:
+
+```
+minimap2 -x asm20 (assembly vs KY962518-ROT)  ->  merge hits into padded windows
+   ->  samtools faidx -r windows (bgzf random access, seconds, no 3 GB decompress)
+   ->  andro forward + RC on the windows only
+```
+
+`src/screen_contigs.py` implements the PAF→window step (`MODE=window`, the pilot
+default). `MODE=full` exists only for synthetic tests.
+
 ### 3.4 Naming & key conventions
 - Assembly file: `{sample}_{hap1|hap2|pat|mat}_hprc_r2_v{ver}.fa.gz` — **two disjoint naming cohorts**
   (104 samples `hap1/hap2`, 127 samples `pat/mat`, no sample uses both).

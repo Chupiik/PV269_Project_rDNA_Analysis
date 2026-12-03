@@ -48,6 +48,39 @@
 
 ---
 
+## 2026-12-03 — Session 2: Stage 1 deliverables + two design-changing discoveries
+
+### ✅ Delivered
+| # | Item | Evidence |
+|---|---|---|
+| 1 | `src/build_manifest.py` — joins both metadata tables with the filesystem; **verifies every haplotype label against the `.fai` contig token**; emits `results/qc/manifest.tsv` (466 rows: 462 analysis + 4 references; 231 samples; 412.7 GB; 1391 Gbp; AFR 140 / AMR 88 / EAS 100 / EUR 60 / SAS 72 / unassigned 2) + `--lookup` for jobs | `logs/manifest_build.txt` |
+| 2 | `src/fasta_utils.py` — streaming stdlib revcomp (byte-identical to Biopython, verified round-trip), `.fai` parsing | `logs/_module_tests3.txt` |
+| 3 | `src/coords.py` — Rule 1, Rule 2, **Rule 2b**, `anchor_spacings`, with self-tests | `python3 -m src.coords` |
+| 4 | `src/screen_contigs.py` — PAF→merged padded windows (+ self-test) | `python3 -m src.screen_contigs --self-test` |
+| 5 | `scripts/01_pilot_andro.pbs` — forward + RC passes, per-step timing (wall + peak RSS), `$SCRATCHDIR` → `clean_scratch`, publishes `results/bed/*.fwd.bed`, `*.rev.bed` and `results/qc/pilot_timing.tsv` | `bash -n` clean |
+| 6 | `scripts/diagnostics/test_pilot_dryrun.sh` — local end-to-end test on synthetic 3-unit arrays (no cluster, no 0.9 GB genome) | `logs/dryrun_final.txt` |
+
+### 🔴 Discovery 1 — `andro` is far too slow for whole genomes
+`t ≈ 5 s + 76.5 s per Mb` → **65 h per strand pass** per 3.03 Gbp haplotype
+(130 h both passes; ~60,000 CPU-h for 462 haplotypes). ⇒ The pilot (and Stage 2)
+now **screen first**: `minimap2` vs `KY962518-ROT` → merge hits into ±1 Mb windows
+→ `samtools faidx -r` (bgzf random access, 0.17 s per contig) → `andro` on the
+windows only. `MODE=full` is retained only for synthetic tests.
+
+### 🔴 Discovery 2 — Rule 2 needed a correction (found by the dry run, not by theory)
+Naive `RDNA` start spacing on a **converted RC** array gives `[72,601, 44,838, 17,075]`
+instead of `[44,838, 44,838]`, because the IGS extension lands on the *smallest*
+start after mirroring. Measuring on `45S` anchor starts is correct in both
+orientations → **Rule 2b**. Both rules are now code + assertions.
+
+### ⏭ Next
+1. User submits the pilot (`qsub scripts/01_pilot_andro.pbs`); we read
+   `results/qc/pilot_timing.tsv` for real per-Mb cost and unit counts.
+2. Then Stage 2 = the same step as a 4-array batch over `manifest.tsv`.
+3. Then Stage 3 parsing (`results/tables/units_master.tsv`) using Rule 1 + 2b.
+
+---
+
 ## Git state
 
 | Item | Value |

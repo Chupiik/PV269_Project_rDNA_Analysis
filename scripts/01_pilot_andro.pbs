@@ -1,0 +1,317 @@
+#!/bin/bash
+# =============================================================================
+# 01_pilot_andro.pbs -- Stage 1 pilot: annotate ONE haplotype with `andro`
+#                       in BOTH strand orientations and time every step.
+#
+# Why two passes:
+#   `andro` only reports rDNA units in the forward orientation relative to
+#   KY962518-ROT (verified empirically: 0 rows on reverse-complemented input,
+#   even with --partial). Arrays in the "-" orientation are therefore invisible
+#   unless we annotate a reverse-complemented copy of the assembly as well.
+#   RC BED coordinates are converted back to forward contig coordinates in
+#   Stage 3 via src.coords.rc_interval_to_forward().
+#
+# What it produces (all lightweight, copied back from $SCRATCHDIR):
+#   results/bed/<SAMPLE>_<HAP>.fwd.bed   forward-strand units (strand "+")
+#   results/bed/<SAMPLE>_<HAP>.rev.bed   RC-strand units (strand "-", RC frame!)
+#   results/qc/pilot_timing.tsv          one row per step: wall time, peak RSS,
+#                                        exit code, output size, RDNA unit counts
+#
+# Everything heavy happens in $SCRATCHDIR and is cleaned by `clean_scratch`.
+# The read-only HPRC data directory is never written to.
+#
+# SUBMIT (from the Project directory):
+#   qsub scripts/01_pilot_andro.pbs
+#   qsub -v SAMPLE=HG00097,HAP=hap1 scripts/01_pilot_andro.pbs      # explicit
+#   qsub -v KEEP_FASTA=0 scripts/01_pilot_andro.pbs                 # less scratch
+#
+# MONITOR:
+#   qstat -u $USER ; tail -f logs/rdna_pilot.o<jobid>
+# =============================================================================
+#PBS -N rdna_pilot
+#PBS -l select=1:ncpus=2:mem=32gb:scratch_local=16gb
+#PBS -l walltime=6:00:00
+#PBS -m ae
+#PBS -M chupacpatrik23@gmail.com
+#PBS -j oe
+#PBS -o /storage/brno2/home/patrik-chupac/PV269/Project/logs/
+
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# 0. Configuration
+# ---------------------------------------------------------------------------
+PROJECT="/storage/brno2/home/patrik-chupac/PV269/Project"
+SAMPLE="${SAMPLE:-HG00097}"      # override with: qsub -v SAMPLE=...
+HAP="${HAP:-hap1}"               # hap1 | hap2
+ANDRO="${ANDRO_BIN:-$PROJECT/.envs/andro/bin/andro}"
+PY="${PYTHON_BIN:-$PROJECT/.envs/andro/bin/python}"
+KEEP_FASTA="${KEEP_FASTA:-1}"    # 0 = delete FASTAs before the RC pass (~3 GB)
+# Optional extra andro flags, e.g. ANDRO_EXTRA_ARGS="--plot ref" (slow)
+read -r -a ANDRO_EXTRA_ARGS <<< "${ANDRO_EXTRA_ARGS:-}"
+
+# Python here must be single-threaded BLAS, otherwise numpy aborts with
+# "pthread_create failed ... Resource temporarily unavailable".
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+export PATH="$(dirname "$ANDRO"):$PATH"
+
+cd "$PROJECT"
+
+echo "=============================================================="
+echo " Stage 1 pilot -- andro forward + reverse-complement annotation"
+echo "=============================================================="
+echo " job id      : ${PBS_JOBID:-<interactive>}"
+echo " host        : $(hostname)"
+echo " date (UTC)  : $(date -u)"
+echo " sample/hap  : $SAMPLE / $HAP"
+echo " andro       : $ANDRO"
+echo " python      : $PY"
+echo " scratch     : ${SCRATCHDIR:-<unset>}"
+echo "=============================================================="
+
+# ---------------------------------------------------------------------------
+# 1. Resolve inputs from the manifest (single source of truth)
+# ---------------------------------------------------------------------------
+if [ ! -s "$PROJECT/results/qc/manifest.tsv" ]; then
+    echo "[$(date -u +%H:%M:%S)] manifest missing -> building it"
+    "$PY" -m src.build_manifest
+fi
+# Resolve the input FASTA. An explicit override wins (tests, contig-level runs);
+# otherwise the manifest is the single source of truth.
+#   qsub -v FASTA_OVERRIDE=/path/to/contig.fa scripts/01_pilot_andro.pbs
+if [ -n "${FASTA_OVERRIDE:-}" ]; then
+    FASTA="$FASTA_OVERRIDE"
+    echo "[$(date -u +%H:%M:%S)] FASTA_OVERRIDE in use: $FASTA"
+else
+    FASTA=$("$PY" -m src.build_manifest --lookup "$SAMPLE" "$HAP") || {
+        echo "ERROR: $SAMPLE $HAP not found in the manifest" >&2; exit 2; }
+fi
+
+FAI="${FASTA}.fai"; GZI="${FASTA}.gzi"
+for f in "$FASTA" "$FAI"; do
+    [ -s "$f" ] || { echo "ERROR: required input missing: $f" >&2; exit 2; }
+done
+[ -x "$ANDRO" ] || { echo "ERROR: andro not executable: $ANDRO" >&2; exit 2; }
+
+TAG="${SAMPLE}_${HAP}"
+if [ -z "${SCRATCHDIR:-}" ]; then
+    echo "WARNING: SCRATCHDIR unset (not running under PBS?) -> using $PROJECT/tmp/scratch" >&2
+    SCRATCHDIR="$PROJECT/tmp/scratch"
+fi
+STAGE="$SCRATCHDIR/rdna_${TAG}"
+OUTDIR="$STAGE/out"
+mkdir -p "$OUTDIR" "$PROJECT/results/bed" "$PROJECT/results/qc" "$PROJECT/logs"
+
+TIMING="$STAGE/pilot_timing.tsv"
+printf 'sample_id\thap\tstep\twall_s\tmax_rss_kb\texit_code\tout_file\tout_bytes\tout_rows\trdna_units\tnote\n' > "$TIMING"
+
+echo "[$(date -u +%H:%M:%S)] input : $FASTA"
+echo "[$(date -u +%H:%M:%S)] contigs: $(wc -l < "$FAI")  bases: $(awk -F'\t' '{s+=$2} END {print s}' "$FAI")"
+
+# ---------------------------------------------------------------------------
+# 2. Helpers: publish results, clean scratch, timed step runner
+# ---------------------------------------------------------------------------
+publish() {  # copy the lightweight products back to the Project (atomic-ish)
+    local rc=0
+    for f in "$OUTDIR/${TAG}.fwd.bed" "$OUTDIR/${TAG}.rev.bed"; do
+        [ -s "$f" ] || continue
+        cp -f "$f" "$PROJECT/results/bed/.$(basename "$f").part" 2>/dev/null || { rc=1; continue; }
+        mv -f "$PROJECT/results/bed/.$(basename "$f").part" \
+              "$PROJECT/results/bed/$(basename "$f")" || rc=1
+        echo "[$(date -u +%H:%M:%S)] published results/bed/$(basename "$f")"
+    done
+    if [ -s "$TIMING" ]; then
+        local target="$PROJECT/results/qc/pilot_timing.tsv"
+        if [ -s "$target" ]; then
+            tail -n +2 "$TIMING" >> "$target" || rc=1   # skip the repeated header
+        else
+            cat "$TIMING" >> "$target" || rc=1          # first run writes the header
+        fi
+        echo "[$(date -u +%H:%M:%S)] appended -> results/qc/pilot_timing.tsv"
+    fi
+    return "$rc"
+}
+
+cleanup() {
+    local code=$?
+    echo "[$(date -u +%H:%M:%S)] cleanup (exit=$code)"
+    publish || echo "WARNING: publish incomplete" >&2
+    # `clean_scratch` is the MetaCentrum helper; fall back to rm if unavailable.
+    if command -v clean_scratch >/dev/null 2>&1; then
+        clean_scratch || rm -rf "$STAGE"
+    else
+        rm -rf "$STAGE"
+    fi
+    exit "$code"
+}
+trap cleanup EXIT
+
+record() {  # step wall rss rc out_file rows units note
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$SAMPLE" "$HAP" "$1" "$2" "${3:-NA}" "$4" "${5:-}" "${6:-0}" "${7:-0}" "${8:-0}" "${9:-}" \
+        >> "$TIMING"
+}
+
+run_step() {  # run_step <step> <expected_output_file> <cmd...>
+    local step="$1" outfile="$2"; shift 2
+    local t0 t1 rc elapsed rss bytes=0 rows=0 units=0 note=""
+    t0=$(date +%s)
+    set +e
+    /usr/bin/time -f '%e %M' -o "$STAGE/.time_${step}" "$@"
+    rc=$?
+    set -e
+    t1=$(date +%s)
+    elapsed=$(( t1 - t0 ))
+    rss="NA"
+    if [ -s "$STAGE/.time_${step}" ]; then
+        read -r t_elapsed t_rss < "$STAGE/.time_${step}" || true
+        [ -n "${t_elapsed:-}" ] && elapsed="$t_elapsed"
+        [ -n "${t_rss:-}" ] && rss="$t_rss"
+    fi
+    if [ -f "$outfile" ]; then
+        bytes=$(stat -c %s "$outfile")
+        rows=$(wc -l < "$outfile")
+        units=$(awk -F'\t' '$4=="RDNA"{n++} END{print n+0}' "$outfile")
+    fi
+    [ "$rc" -ne 0 ] && note="STEP FAILED"
+    record "$step" "$elapsed" "$rss" "$rc" "$(basename "$outfile")" "$rows" "$units" "$note"
+    echo "[$(date -u +%H:%M:%S)] $step: exit=$rc wall=${elapsed}s rss=${rss}KB rows=$rows units=$units"
+    return "$rc"
+}
+
+# ---------------------------------------------------------------------------
+# 3. Stage the inputs into node-local scratch (never compute off /storage)
+# ---------------------------------------------------------------------------
+GZ_LOCAL="$STAGE/$(basename "$FASTA")"
+run_step "stage_copy" "$GZ_LOCAL" cp -f "$FASTA" "$GZ_LOCAL"
+cp -f "$FAI" "$STAGE/" || true
+[ -s "$GZI" ] && cp -f "$GZI" "$STAGE/" || true
+LOCAL_FAI="$STAGE/$(basename "$FAI")"
+
+# ---------------------------------------------------------------------------
+# 4. Choose WHAT to annotate
+#
+#    `andro` costs ~76.5 s per Mb of input (measured: 5 s + 7.65e-5 s/bp), so a
+#    whole 3.03 Gbp haplotype needs ~65 h per strand pass -- far beyond any
+#    walltime. We therefore annotate only rDNA-positive windows:
+#
+#      screen (minimap2 vs KY962518-ROT) -> merge hits into padded windows
+#      -> extract windows with samtools faidx (bgzf random access, seconds)
+#
+#    MODE=window  (default) : screen + annotate windows  (recommended)
+#    MODE=full              : annotate the whole assembly (~65 h/pass; do not
+#                             submit this for a real genome)
+# ---------------------------------------------------------------------------
+MODE="${MODE:-window}"
+FLANK="${FLANK:-1000000}"        # padding around each hit cluster, bp
+MINIMAP2=$("$PY" -c 'from src.config import MINIMAP2_BIN; print(MINIMAP2_BIN)')
+SAMTOOLS=$("$PY" -c 'from src.config import SAMTOOLS_BIN; print(SAMTOOLS_BIN)')
+RDNA_REF=$("$PY" -c 'from src.config import ANDRO_REFERENCE; print(ANDRO_REFERENCE)')
+NCPUS="${PBS_NCPUS:-2}"
+
+if [ "$MODE" = "window" ]; then
+    echo "[$(date -u +%H:%M:%S)] MODE=window (screen -> extract -> annotate)"
+
+    HITS="$STAGE/hits.paf"
+    run_step "screen_minimap2" "$HITS" \
+        bash -c "'$MINIMAP2' -x asm20 -N 200 -p 0.1 -t $NCPUS '$RDNA_REF' '$GZ_LOCAL' > '$HITS'"
+
+    WINDOWS="$STAGE/windows.bed"
+    run_step "screen_windows" "$WINDOWS" \
+        env PYTHONPATH="$PROJECT" "$PY" -m src.screen_contigs "$HITS" \
+            --fai "$LOCAL_FAI" --out "$WINDOWS" \
+            --summary "$STAGE/screen_summary.json" \
+            --ids "$STAGE/window_ids.txt" --flank "$FLANK"
+    echo "----- window table -----"; cat "$WINDOWS"
+
+    ANNOT="$STAGE/${TAG}.windows.fa"
+    run_step "extract_windows" "$ANNOT" \
+        bash -c "\"$SAMTOOLS\" faidx -r '$STAGE/window_ids.txt' -o '$ANNOT' '$GZ_LOCAL'"
+    [ -s "$ANNOT" ] || { echo "ERROR: window extraction produced an empty FASTA" >&2; exit 3; }
+    echo "[$(date -u +%H:%M:%S)] annotation input: $(stat -c %s "$ANNOT") bytes, $(grep -c '^>' "$ANNOT") windows"
+else
+    echo "[$(date -u +%H:%M:%S)] MODE=full (whole-assembly annotation; expect ~65 h/pass)"
+    ANNOT="$STAGE/${TAG}.fa"
+    DECOMP="gunzip -c"
+    command -v pigz >/dev/null 2>&1 && DECOMP="pigz -dc -p $NCPUS"
+    run_step "decompress" "$ANNOT" bash -c "$DECOMP '$GZ_LOCAL' > '$ANNOT'"
+    [ -s "$ANNOT" ] || { echo "ERROR: decompression produced an empty FASTA" >&2; exit 3; }
+fi
+
+# ---------------------------------------------------------------------------
+# 5. Forward-strand annotation (strand "+")
+# ---------------------------------------------------------------------------
+FWD_BED="$OUTDIR/${TAG}.fwd.bed"
+run_step "andro_forward" "$FWD_BED" \
+    "$ANDRO" ${ANDRO_EXTRA_ARGS[@]+"${ANDRO_EXTRA_ARGS[@]}"} -o "$FWD_BED" "$ANNOT"
+
+# ---------------------------------------------------------------------------
+# 6. Reverse-complement the input, keeping contig names/order identical
+# ---------------------------------------------------------------------------
+RC_ANNOT="$STAGE/${TAG}.rc.fa"
+run_step "revcomp" "$RC_ANNOT" \
+    env PYTHONPATH="$PROJECT" "$PY" -m src.fasta_utils revcomp "$ANNOT" "$RC_ANNOT" --width 60
+
+# ---------------------------------------------------------------------------
+# 7. Reverse-strand annotation (strand "-"; coordinates are in the RC frame!)
+# ---------------------------------------------------------------------------
+REV_BED="$OUTDIR/${TAG}.rev.bed"
+run_step "andro_reverse" "$REV_BED" \
+    "$ANDRO" ${ANDRO_EXTRA_ARGS[@]+"${ANDRO_EXTRA_ARGS[@]}"} -o "$REV_BED" "$RC_ANNOT"
+
+# Free scratch before publishing if asked
+if [ "$KEEP_FASTA" = "0" ]; then
+    rm -f "$ANNOT" "$RC_ANNOT"
+    echo "[$(date -u +%H:%M:%S)] deleted annotation FASTAs (KEEP_FASTA=0)"
+fi
+
+# ---------------------------------------------------------------------------
+# 8. QC: contig-name consistency between the two passes + unit summary
+# ---------------------------------------------------------------------------
+echo "--------------------------------------------------------------"
+echo " pilot summary for $TAG"
+echo "--------------------------------------------------------------"
+FWD_UNITS=$(awk -F'\t' '$4=="RDNA"{n++} END{print n+0}' "$FWD_BED" 2>/dev/null || echo 0)
+REV_UNITS=$(awk -F'\t' '$4=="RDNA"{n++} END{print n+0}' "$REV_BED" 2>/dev/null || echo 0)
+echo " forward (+) RDNA units : $FWD_UNITS"
+echo " reverse (-) RDNA units : $REV_UNITS"
+echo " total units            : $(( FWD_UNITS + REV_UNITS ))"
+echo " contigs with fwd units : $(cut -f1 "$FWD_BED" 2>/dev/null | sort -u | wc -l)"
+echo " contigs with rev units : $(cut -f1 "$REV_BED" 2>/dev/null | sort -u | wc -l)"
+echo " 45S rows (fwd/rev)     : $(awk -F'\t' '$4=="45S"' "$FWD_BED" | wc -l) / $(awk -F'\t' '$4=="45S"' "$REV_BED" | wc -l)"
+echo " partial (_inc) rows    : $(awk -F'\t' '$4 ~ /_inc$/' "$FWD_BED" "$REV_BED" 2>/dev/null | wc -l)"
+if [ -s "$FWD_BED" ] && [ -s "$REV_BED" ]; then
+    n_fwd=$(cut -f1 "$FWD_BED" | sort -u | wc -l)
+    n_rev=$(cut -f1 "$REV_BED" | sort -u | wc -l)
+    [ "$n_fwd" -eq "$n_rev" ] \
+        && echo " contig sets match      : yes (revcomp preserved headers/order)" \
+        || echo " contig sets match      : NO -> investigate before Stage 3"
+fi
+echo " scratch usage          : $(du -sh "$STAGE" 2>/dev/null | cut -f1)"
+echo "--------------------------------------------------------------"
+if [ -s "$STAGE/screen_summary.json" ]; then
+    echo " screening + cost projection (model: t = 5 s + 76.5 s per Mb)"
+    "$PY" - "$STAGE/screen_summary.json" <<'PY'
+import json
+import sys
+
+s = json.load(open(sys.argv[1]))
+win_mb, gen_mb = s["window_bp"] / 1e6, s["genome_bp"] / 1e6
+cost = lambda mb: 5 + 76.5 * mb          # measured linear model, seconds
+
+
+def hours(mb: float) -> float:
+    return 2 * cost(mb) / 3600           # both strand passes
+
+
+print(f"   rDNA hits            : {s['n_hits']} on {s['n_contigs_with_hits']} contigs")
+print(f"   annotation windows   : {s['n_windows']} covering {win_mb:.1f} Mb "
+      f"({100 * s['window_fraction']:.2f}% of {gen_mb:.1f} Mb)")
+print(f"   projected andro time : {hours(win_mb):.2f} h (windowed, both passes)")
+print(f"                           {hours(gen_mb):.1f} h (whole genome, both passes)")
+PY
+    echo "--------------------------------------------------------------"
+fi
+echo "NOTE: rev.bed coordinates are in the RC frame; Stage 3 converts them with"
+echo "      fwd_start = contig_len - rc_end, fwd_end = contig_len - rc_start."
+echo "--------------------------------------------------------------"
