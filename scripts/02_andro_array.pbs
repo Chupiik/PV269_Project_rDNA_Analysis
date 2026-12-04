@@ -1,0 +1,440 @@
+#!/bin/bash
+# =============================================================================
+# 02_andro_array.pbs -- STAGE 2: annotate ALL 462 HPRC analysis haplotypes with
+#                       `andro` (forward + reverse-complement) as one PBS Pro
+#                       job array.
+#
+# WHY AN ARRAY OF WINDOWS
+#   `andro` costs ~76.5 s per Mb, i.e. ~65 h for a whole 3 Gbp haplotype, so
+#   each task screens first (see src/screen_contigs.py):
+#
+#     minimap2 vs KY962518-ROT (45 kb) -> 2 kb+ hits -> clusters -> +/-1 Mb
+#       padding -> OVERLAPPING WINDOWS MERGED -> samtools faidx -r (bgzf random
+#       access) -> andro forward + andro on the reverse complement
+#
+#   Stage 1 pilot job 26260483 proved the pipeline works but produced 3,561
+#   overlapping windows / 7,536 Mb (248 % of a 3 Gbp genome) and pushed scratch
+#   to its 16 GB limit. src/screen_contigs.py now merges the padded intervals, so
+#   a 3 Gbp haplotype needs a few dozen windows (mock regression:
+#   scripts/diagnostics/test_screen_merge.sh -> 50 windows / 59 Mb).
+#   That is why 8 GB scratch and 2 h walltime are ample here.
+#
+# INPUT   results/qc/batch_tasks.tsv   (462 rows; built by
+#                                      `python3 -m src.build_batch_tasks`)
+#         $PBS_ARRAY_INDEX             selects the row == task_id (1..462)
+#
+# OUTPUT  results/bed/<sample>_<hap>.fwd.bed    forward ("+") unit rows
+#         results/bed/<sample>_<hap>.rev.bed    RC-pass rows ("-", RC frame!)
+#         results/bed/<sample>_<hap>.done       SUCCESS marker: fwd_units,
+#                                               rev_units, counts, job id
+#         results/qc/batch/<tag>.timing.tsv     per-step wall time + peak RSS
+#                                               (same schema as pilot_timing.tsv)
+#         results/qc/batch/<tag>.screen.json    window/hit summary
+#         results/qc/batch/<tag>.failed         failure marker (+1 line appended
+#                                               to results/qc/batch_failed.tsv)
+#
+# IDEMPOTENT: a task whose results/bed/<tag>.done exists exits 0 immediately, so
+#   a rerun only processes missing/failed tasks. Use FORCE=1 to redo a task.
+#   An ABSENT .rev.bed next to a valid .fwd.bed with exit=0 means rev_units = 0
+#   (publish() skips 0-byte files; andro exits 0 when it finds no unit) -- see
+#   src/coords.py Rule 4. It is NOT a failure.
+#
+# SUBMIT (the human runs qsub; the agent never does):
+#   cd /storage/brno2/home/patrik-chupac/PV269/Project
+#   python3 -m src.build_batch_tasks                  # refresh the task table
+#   qsub scripts/02_andro_array.pbs                   # uses #PBS -J 1-462%30
+#   qsub -J 1-462%60 scripts/02_andro_array.pbs       # command line overrides
+#   qsub -J 1-50%20   scripts/02_andro_array.pbs      # one chunk at a time
+#   qsub -v FORCE=1,FLANK=500000 scripts/02_andro_array.pbs
+#   bash scripts/02_andro_array.pbs                    # DRY_RUN=1 auto (no PBS)
+#
+#   PBS Pro 23.06 on MetaCentrum: `-J X-Y[:Z][%max_subjobs]` (see `man qsub`),
+#   i.e. `1-462%30` = indices 1..462, at most 30 subjobs running at once.
+#
+# MONITOR / RESUME
+#   qstat -u $USER -J            # array progress (one line per subjob)
+#   python3 -m src.build_batch_tasks --status
+#   awk -F'\t' 'FNR==1{next} {print}' results/bed/*.done | head
+#   # resubmit only what is missing: the .done check makes a full resubmit safe
+# =============================================================================
+#PBS -N rdna_arr
+#PBS -J 1-462%30
+#PBS -l select=1:ncpus=2:mem=8gb:scratch_local=8gb
+#PBS -l walltime=02:00:00
+#PBS -m ae
+#PBS -M chupacpatrik23@gmail.com
+#PBS -j oe
+#PBS -o /storage/brno2/home/patrik-chupac/PV269/Project/logs/
+
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# 0. Project + toolchain
+#    Under PBS the script may run from the pbs_mom spool directory, so $0 is not
+#    a reliable anchor; the absolute path below is the project's convention
+#    (same as 01_pilot_andro.pbs) with a $0-based fallback for local runs.
+# ---------------------------------------------------------------------------
+PROJECT="${PROJECT:-/storage/brno2/home/patrik-chupac/PV269/Project}"
+RDNA_LIB="$PROJECT/scripts/lib/rdna_tools.sh"
+if [ ! -r "$RDNA_LIB" ]; then
+    RDNA_LIB="$(cd "$(dirname "$0")" && pwd)/lib/rdna_tools.sh"
+fi
+[ -r "$RDNA_LIB" ] || { echo "ERROR: cannot read $RDNA_LIB" >&2; exit 2; }
+# shellcheck source=lib/rdna_tools.sh
+. "$RDNA_LIB"
+rdna_init
+
+# Table + output locations (all overridable, which is what the local
+# integration test scripts/diagnostics/test_stage2_array.sh relies on).
+TASKS="${TASKS:-$PROJECT/results/qc/batch_tasks.tsv}"
+BEDDIR="${BEDDIR:-$PROJECT/results/bed}"
+BATCHDIR="${BATCHDIR:-$PROJECT/results/qc/batch}"
+FAILED_TSV="${FAILED_TSV:-$PROJECT/results/qc/batch_failed.tsv}"
+
+# Screening parameters (override with: qsub -v FLANK=...,MIN_ALN_LEN=...)
+FLANK="${FLANK:-1000000}"        # padding around each rDNA cluster, bp
+MIN_ALN_LEN="${MIN_ALN_LEN:-2000}"   # minimap2 alignment block length filter, bp
+NCPUS="${PBS_NCPUS:-2}"
+FORCE="${FORCE:-0}"              # 1 = ignore an existing .done marker
+# Optional extra andro flags, e.g. ANDRO_EXTRA_ARGS="--partial" (see D6)
+read -r -a ANDRO_EXTRA_ARGS <<< "${ANDRO_EXTRA_ARGS:-}"
+
+mkdir -p "$BEDDIR" "$BATCHDIR" "$PROJECT/results/qc" "$PROJECT/logs"
+
+# EXIT_STATE drives the EXIT trap: ok = publish, fail = failed marker,
+# skip = nothing to do (already finished, dry run, ...)
+EXIT_STATE="fail"
+FAILED_STEP="init"
+
+
+# ---------------------------------------------------------------------------
+# 1. Helpers: timed step runner, atomic publish, markers, cleanup
+# ---------------------------------------------------------------------------
+record() {  # record step wall rss rc out_file out_bytes out_rows units note
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$SAMPLE" "$HAP" "$1" "$2" "${3:-NA}" "$4" "${5:-}" "$6" "$7" "$8" "${9:-}" \
+        >> "$TIMING"
+}
+
+run_step() {  # run_step <step> <expected_output_file> <cmd...>
+    local step="$1" outfile="$2"; shift 2
+    local t0 t1 rc elapsed rss="NA" bytes=0 rows=0 units=0 note="" t_line=""
+    FAILED_STEP="$step"
+    t0=$(date +%s)
+    set +e
+    /usr/bin/time -f '%e %M' -o "$STAGE/.time_${step}" "$@"
+    rc=$?
+    set -e
+    t1=$(date +%s)
+    elapsed=$(( t1 - t0 ))
+    if [ -s "$STAGE/.time_${step}" ]; then
+        # GNU time may print "Command exited with non-zero status N" BEFORE the
+        # measurement, so only accept a line that is exactly "<secs> <kbytes>".
+        t_line=$(tail -n 1 "$STAGE/.time_${step}" 2>/dev/null || true)
+        if [[ "$t_line" =~ ^([0-9]+([.][0-9]+)?)[[:space:]]+([0-9]+)$ ]]; then
+            elapsed="${BASH_REMATCH[1]}"
+            rss="${BASH_REMATCH[3]}"
+        else
+            echo "[$(date -u +%H:%M:%S)] WARNING: $step: unparsable timing line" \
+                 "'$t_line' -> keeping wall=${elapsed}s rss=NA" >&2
+        fi
+    fi
+    if [ -f "$outfile" ]; then
+        bytes=$(stat -c %s "$outfile")
+        rows=$(wc -l < "$outfile")
+        units=$(awk -F'\t' '$4=="RDNA"{n++} END{print n+0}' "$outfile")
+    fi
+    [ "$rc" -ne 0 ] && note="STEP FAILED"
+    record "$step" "$elapsed" "$rss" "$rc" "$(basename "$outfile")" \
+           "$bytes" "$rows" "$units" "$note"
+    echo "[$(date -u +%H:%M:%S)] $step: exit=$rc wall=${elapsed}s rss=${rss}KB rows=$rows units=$units"
+    return "$rc"
+}
+
+atomic_put() {  # atomic_put <src> <dst>  (same-dir rename: readers never see half a file)
+    local src="$1" dst="$2" dir
+    dir=$(dirname "$dst")
+    cp -f "$src" "$dir/.$(basename "$dst").part" || return 1
+    mv -f "$dir/.$(basename "$dst").part" "$dst"
+}
+
+publish() {  # copy the lightweight products back into the project
+    local rc=0 f
+    for f in "$OUTDIR/${TAG}.fwd.bed" "$OUTDIR/${TAG}.rev.bed"; do
+        [ -s "$f" ] || continue                     # 0-byte => 0 units (Rule 4)
+        if atomic_put "$f" "$BEDDIR/$(basename "$f")"; then
+            echo "[$(date -u +%H:%M:%S)] published results/bed/$(basename "$f")"
+        else
+            echo "WARNING: cannot publish $(basename "$f")" >&2; rc=1
+        fi
+    done
+    [ -s "$TIMING" ] && { atomic_put "$TIMING" "$BATCHDIR/${TAG}.timing.tsv" || rc=1; }
+    if [ -s "$STAGE/screen_summary.json" ]; then
+        atomic_put "$STAGE/screen_summary.json" "$BATCHDIR/${TAG}.screen.json" || rc=1
+    fi
+    return "$rc"
+}
+
+write_done_marker() {  # write_done_marker <fwd_units> <rev_units> <n_windows> <window_bp>
+    local fwd="$1" rev="$2" nwin="$3" wbp="$4"
+    local fwd_bed="$OUTDIR/${TAG}.fwd.bed" rev_bed="$OUTDIR/${TAG}.rev.bed"
+    local fwd_bytes=0 rev_bytes=0 part="$BEDDIR/.${TAG}.done.part"
+    [ -s "$fwd_bed" ] && fwd_bytes=$(stat -c %s "$fwd_bed")
+    [ -s "$rev_bed" ] && rev_bytes=$(stat -c %s "$rev_bed")
+    {
+        # header must be exactly src.build_batch_tasks.MARKER_COLUMNS (14 fields)
+        printf 'tag\tsample_id\thap\ttask_id\tfwd_units\trev_units\ttotal_units\tn_windows\twindow_bp\tfwd_bed_bytes\trev_bed_bytes\ttask_exit\tjob_id\tcompleted_utc\n'
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$TAG" "$SAMPLE" "$HAP" "$TASK_ID" "$fwd" "$rev" "$(( fwd + rev ))" \
+            "$nwin" "$wbp" "$fwd_bytes" "$rev_bytes" 0 \
+            "${PBS_JOBID:-local}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    } > "$part" && mv -f "$part" "$BEDDIR/${TAG}.done"
+    echo "[$(date -u +%H:%M:%S)] marker: results/bed/${TAG}.done (fwd=$fwd rev=$rev)"
+}
+
+write_failed_marker() {  # write_failed_marker <step> <exit_code>
+    local step="$1" code="$2" part="$BATCHDIR/.${TAG}.failed.part"
+    local stamp
+    stamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    {
+        printf 'tag\tsample_id\thap\ttask_id\tfailed_step\texit_code\tjob_id\tfailed_utc\n'
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$TAG" "$SAMPLE" "$HAP" "$TASK_ID" "$step" "$code" \
+            "${PBS_JOBID:-local}" "$stamp"
+    } > "$part" && mv -f "$part" "$BATCHDIR/${TAG}.failed"
+    if [ -s "$FAILED_TSV" ]; then
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$TAG" "$SAMPLE" "$HAP" "$TASK_ID" \
+            "$step" "$code" "${PBS_JOBID:-local}" "$stamp" >> "$FAILED_TSV"
+    else
+        {
+            printf 'tag\tsample_id\thap\ttask_id\tfailed_step\texit_code\tjob_id\tfailed_utc\n'
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$TAG" "$SAMPLE" "$HAP" "$TASK_ID" \
+                "$step" "$code" "${PBS_JOBID:-local}" "$stamp"
+        } >> "$FAILED_TSV"
+    fi
+    echo "[$(date -u +%H:%M:%S)] FAILED marker: results/qc/batch/${TAG}.failed" \
+         "(step=$step exit=$code)" >&2
+}
+
+cleanup() {
+    local code=$?
+    echo "[$(date -u +%H:%M:%S)] cleanup (exit=$code state=$EXIT_STATE)"
+    case "$EXIT_STATE" in
+        ok)   publish || { echo "WARNING: publish incomplete" >&2; code=1; } ;;
+        fail) write_failed_marker "$FAILED_STEP" "$code" ;;
+        skip) : ;;
+    esac
+    if [ -n "${STAGE:-}" ] && [ -d "${STAGE:-}" ]; then
+        if command -v clean_scratch >/dev/null 2>&1; then
+            clean_scratch || rm -rf "$STAGE"
+        else
+            rm -rf "$STAGE"
+        fi
+    fi
+    exit "$code"
+}
+trap cleanup EXIT
+
+# ---------------------------------------------------------------------------
+# 2. Which task am I?  $PBS_ARRAY_INDEX -> row of results/qc/batch_tasks.tsv
+# ---------------------------------------------------------------------------
+TASK_ID="${PBS_ARRAY_INDEX:-${PBS_ARRAYID:-${TASK_ID:-}}}"
+if [ -z "$TASK_ID" ]; then
+    echo "ERROR: no array index (\$PBS_ARRAY_INDEX) and no TASK_ID given." >&2
+    echo "       submit with: qsub -J 1-462%30 scripts/02_andro_array.pbs" >&2
+    echo "       or locally : DRY_RUN=1 TASK_ID=7 bash scripts/02_andro_array.pbs" >&2
+    EXIT_STATE="skip"
+    exit 2
+fi
+
+# Build the task table once, if it is missing (guarded so 30 concurrent tasks
+# cannot race each other into writing it).
+if [ ! -s "$TASKS" ]; then
+    echo "[$(date -u +%H:%M:%S)] $TASKS missing -> building it (guarded)"
+    if mkdir "$TASKS.lock" 2>/dev/null; then
+        if ! "$PY" -m src.build_batch_tasks; then
+            rmdir "$TASKS.lock" 2>/dev/null || true
+            echo "ERROR: build_batch_tasks failed" >&2
+            EXIT_STATE="skip"; exit 2
+        fi
+        rmdir "$TASKS.lock" 2>/dev/null || true
+    else
+        for _ in $(seq 1 120); do          # wait up to 2 min for the lock holder
+            [ -s "$TASKS" ] && break
+            sleep 1
+        done
+    fi
+fi
+[ -s "$TASKS" ] || { echo "ERROR: task table unavailable: $TASKS" >&2; EXIT_STATE="skip"; exit 2; }
+
+# Look the row up BY COLUMN NAME, so the table can gain columns safely.
+ROW=$(awk -F'\t' -v id="$TASK_ID" '
+    NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+    $col["task_id"] == id { print; found = 1; exit }
+    END { if (!found) exit 1 }
+' "$TASKS") || { echo "ERROR: task_id $TASK_ID not in $TASKS" >&2; EXIT_STATE="skip"; exit 2; }
+
+IFS=$'\t' read -r -a FIELDS <<< "$ROW"
+# column order is fixed by src.build_batch_tasks.COLUMNS
+TASK_ID="${FIELDS[0]}"
+SAMPLE="${FIELDS[1]}"
+HAP="${FIELDS[2]}"
+TAG="${FIELDS[3]}"
+FASTA="${FIELDS[4]}"
+SUPERPOP="${FIELDS[6]}"
+
+DONE_MARK="$BEDDIR/${TAG}.done"
+if [ -s "$DONE_MARK" ] && [ "$FORCE" != "1" ]; then
+    echo "[$(date -u +%H:%M:%S)] $TAG already done -> skipping (FORCE=1 to redo)"
+    tail -n 1 "$DONE_MARK" | cut -f1-7
+    EXIT_STATE="skip"
+    exit 0
+fi
+[ -s "$FASTA" ] || { echo "ERROR: input FASTA missing: $FASTA" >&2; EXIT_STATE="fail"; exit 2; }
+[ -s "${FASTA}.fai" ] || { echo "ERROR: .fai missing: ${FASTA}.fai" >&2; EXIT_STATE="fail"; exit 2; }
+
+N_TASKS=$(awk 'END{print NR - 1}' "$TASKS")
+rdna_banner "Stage 2 task $TASK_ID/$N_TASKS -- $TAG" \
+            "sample/hap  : $SAMPLE / $HAP" \
+            "superpop    : $SUPERPOP" \
+            "input       : $FASTA" \
+            "flank       : $FLANK bp   min-aln-len: $MIN_ALN_LEN bp"
+
+# Local dry run (no PBS, no heavy compute): resolve everything, then stop.
+if [ "${DRY_RUN:-0}" = "1" ] || [ -z "${PBS_JOBID:-}" ]; then
+    if [ -z "${PBS_JOBID:-}" ] && [ "${DRY_RUN:-0}" != "1" ]; then
+        echo "NOT running under PBS -> DRY_RUN mode (pass DRY_RUN=0 to force)"
+    fi
+    echo "DRY RUN: would screen $TAG with"
+    echo "  minimap2 -x asm20 -N 200 -p 0.1 -t $NCPUS \$RDNA_REF $FASTA > hits.paf"
+    echo "  python3 -m src.screen_contigs hits.paf --fai ${FASTA}.fai --flank $FLANK --min-aln-len $MIN_ALN_LEN"
+    echo "  samtools faidx -r window_ids.txt -o windows.fa $FASTA"
+    echo "  andro -o results/bed/${TAG}.fwd.bed windows.fa   (+ revcomp + andro on the RC copy)"
+    EXIT_STATE="skip"
+    exit 0
+fi
+
+
+
+# ---------------------------------------------------------------------------
+# 3. Toolchain (must pass BEFORE anything is staged: the exit=127 trap)
+# ---------------------------------------------------------------------------
+if ! rdna_resolve_minimap2; then
+    echo "ERROR: minimap2 unavailable -> aborting" >&2
+    EXIT_STATE="fail"; exit 2
+fi
+echo "[$(date -u +%H:%M:%S)] samtools : $SAMTOOLS"
+echo "[$(date -u +%H:%M:%S)] rDNA ref : $RDNA_REF"
+
+if [ -z "${SCRATCHDIR:-}" ]; then
+    echo "WARNING: SCRATCHDIR unset -> using $PROJECT/tmp/scratch" >&2
+    SCRATCHDIR="$PROJECT/tmp/scratch"
+fi
+STAGE="$SCRATCHDIR/rdna_${TAG}_${TASK_ID}"
+OUTDIR="$STAGE/out"
+mkdir -p "$OUTDIR"
+
+TIMING="$STAGE/timing.tsv"
+printf 'sample_id\thap\tstep\twall_s\tmax_rss_kb\texit_code\tout_file\tout_bytes\tout_rows\trdna_units\tnote\n' > "$TIMING"
+
+# ---------------------------------------------------------------------------
+# 4. Stage the assembly + its index into node-local scratch
+# ---------------------------------------------------------------------------
+GZ_LOCAL="$STAGE/$(basename "$FASTA")"
+FAILED_STEP="stage_copy"
+run_step "stage_copy" "$GZ_LOCAL" cp -f "$FASTA" "$GZ_LOCAL"
+cp -f "${FASTA}.fai" "$STAGE/" || true
+[ -s "${FASTA}.gzi" ] && cp -f "${FASTA}.gzi" "$STAGE/" || true
+LOCAL_FAI="$STAGE/$(basename "${FASTA}.fai")"
+[ -s "$LOCAL_FAI" ] || { echo "ERROR: .fai did not stage" >&2; EXIT_STATE="fail"; exit 2; }
+echo "[$(date -u +%H:%M:%S)] staged: $(stat -c %s "$GZ_LOCAL") bytes, $(wc -l < "$LOCAL_FAI") contigs"
+
+# ---------------------------------------------------------------------------
+# 5. Screen: minimap2 hits -> merged +/-flank windows -> faidx extraction
+# ---------------------------------------------------------------------------
+HITS="$STAGE/hits.paf"
+FAILED_STEP="screen_minimap2"
+run_step "screen_minimap2" "$HITS" \
+    bash -c "'$MINIMAP2' -x asm20 -N 200 -p 0.1 -t $NCPUS '$RDNA_REF' '$GZ_LOCAL' > '$HITS'"
+
+WINDOWS="$STAGE/windows.bed"
+FAILED_STEP="screen_windows"
+set +e
+run_step "screen_windows" "$WINDOWS" \
+    env PYTHONPATH="$PROJECT" "$PY" -m src.screen_contigs "$HITS" \
+        --fai "$LOCAL_FAI" --out "$WINDOWS" \
+        --summary "$STAGE/screen_summary.json" \
+        --ids "$STAGE/window_ids.txt" \
+        --flank "$FLANK" --min-aln-len "$MIN_ALN_LEN"
+SCREEN_RC=$?
+set -e
+if [ "$SCREEN_RC" -eq 3 ]; then
+    # Exit 3 = no rDNA windows at all. A legitimate (if surprising) result:
+    # record 0/0 units instead of failing the task, so the batch does not stall.
+    echo "[$(date -u +%H:%M:%S)] no rDNA windows for $TAG -> 0 forward / 0 reverse units"
+    write_done_marker 0 0 0 0
+    EXIT_STATE="ok"
+    exit 0
+elif [ "$SCREEN_RC" -ne 0 ]; then
+    echo "ERROR: screening failed (exit=$SCREEN_RC)" >&2
+    EXIT_STATE="fail"; exit "$SCREEN_RC"
+fi
+
+N_WINDOWS=$(awk 'END{print NR - 1}' "$WINDOWS")
+WINDOW_BP=$(awk -F'\t' 'NR > 1 { sum += $7 } END { print sum + 0 }' "$WINDOWS")
+echo "----- $TAG window table ($N_WINDOWS windows, $(( WINDOW_BP / 1000000 )) Mb) -----"
+cat "$WINDOWS"
+
+ANNOT="$STAGE/${TAG}.windows.fa"
+FAILED_STEP="extract_windows"
+run_step "extract_windows" "$ANNOT" \
+    bash -c "\"$SAMTOOLS\" faidx -r '$STAGE/window_ids.txt' -o '$ANNOT' '$GZ_LOCAL' 2>/dev/null"
+[ -s "$ANNOT" ] || { echo "ERROR: window extraction produced an empty FASTA" >&2; EXIT_STATE="fail"; exit 3; }
+echo "[$(date -u +%H:%M:%S)] annotation input: $(stat -c %s "$ANNOT") bytes," \
+     "$(grep -c '^>' "$ANNOT") records, $(du -sh "$STAGE" | cut -f1) on scratch"
+
+rm -f "$GZ_LOCAL" || true      # free scratch before the RC pass (8 GB budget)
+
+
+# ---------------------------------------------------------------------------
+# 6. andro forward ("+")  -- andro writes strand "." for every row
+# ---------------------------------------------------------------------------
+FWD_BED="$OUTDIR/${TAG}.fwd.bed"
+FAILED_STEP="andro_forward"
+run_step "andro_forward" "$FWD_BED" \
+    "$ANDRO" ${ANDRO_EXTRA_ARGS[@]+"${ANDRO_EXTRA_ARGS[@]}"} -o "$FWD_BED" "$ANNOT"
+
+# ---------------------------------------------------------------------------
+# 7. Reverse complement (contig names/order preserved) + andro ("-", RC frame)
+#    Rule 1 is applied later, per window, by src.coords.window_bed_to_contig().
+# ---------------------------------------------------------------------------
+RC_ANNOT="$STAGE/${TAG}.rc.fa"
+FAILED_STEP="revcomp"
+run_step "revcomp" "$RC_ANNOT" \
+    env PYTHONPATH="$PROJECT" "$PY" -m src.fasta_utils revcomp "$ANNOT" "$RC_ANNOT" --width 60
+rm -f "$ANNOT" || true
+
+REV_BED="$OUTDIR/${TAG}.rev.bed"
+FAILED_STEP="andro_reverse"
+run_step "andro_reverse" "$REV_BED" \
+    "$ANDRO" ${ANDRO_EXTRA_ARGS[@]+"${ANDRO_EXTRA_ARGS[@]}"} -o "$REV_BED" "$RC_ANNOT"
+rm -f "$RC_ANNOT" || true
+
+# ---------------------------------------------------------------------------
+# 8. Counts + success marker
+# ---------------------------------------------------------------------------
+FWD_UNITS=$(awk -F'\t' '$4=="RDNA"{n++} END{print n+0}' "$FWD_BED" 2>/dev/null || echo 0)
+REV_UNITS=$(awk -F'\t' '$4=="RDNA"{n++} END{print n+0}' "$REV_BED" 2>/dev/null || echo 0)
+echo "--------------------------------------------------------------"
+echo " $TAG summary"
+echo "--------------------------------------------------------------"
+echo " forward (+) RDNA units : $FWD_UNITS"
+echo " reverse (-) RDNA units : $REV_UNITS   (no .rev.bed => 0 units, not a failure)"
+echo " total units            : $(( FWD_UNITS + REV_UNITS ))"
+echo " windows / window bp    : $N_WINDOWS / $WINDOW_BP"
+echo " scratch usage          : $(du -sh "$STAGE" 2>/dev/null | cut -f1)"
+echo "--------------------------------------------------------------"
+
+write_done_marker "$FWD_UNITS" "$REV_UNITS" "$N_WINDOWS" "$WINDOW_BP"
+EXIT_STATE="ok"
+echo "[$(date -u +%H:%M:%S)] $TAG finished OK"

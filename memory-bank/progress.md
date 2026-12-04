@@ -81,7 +81,45 @@ orientations → **Rule 2b**. Both rules are now code + assertions.
 
 ---
 
-## Git state
+## 2026-12-03 — Session 3: pilot triage → window-merge fix, coordinate rules, Stage 2 array
+
+### ✅ Delivered
+| # | Item | Evidence |
+|---|---|---|
+| 1 | **Window-explosion fix** in `src/screen_contigs.py`: 2 kb alignment-block filter, clusters, `±flank` padding + clamping, then **merge of overlapping/adjacent padded intervals**; `max_window` now *tiles* instead of dropping hits; `window_id` = faidx region | `python3 -m src.screen_contigs --self-test` (9 groups, incl. the 47-window pilot contig) |
+| 2 | **Mock overlapping-PAF regression** (old `git HEAD` code vs new, same PAF) | `scripts/diagnostics/test_screen_merge.sh` → **1,174 windows / 2,324.7 Mb (219.8 %)** → **50 windows / 59.2 Mb (5.60 %)**; `logs/test_screen_merge.txt` |
+| 3 | **Real-data regression on the worst pilot contig** (`HG00097#1#JBIRDD010000049.1`, 129.9 Mb, real `minimap2 -x asm20 -N 200 -p 0.1`) | `scripts/diagnostics/test_screen_real_contig.sh` → **151 windows / 314.1 Mb (241.8 %)** → **16 windows / 109.2 Mb (84.0 %)**, non-overlapping; `logs/screen_real_contig.txt` |
+| 4 | **Rule 3** in `src/coords.py`: `WindowRef`, `parse_window_name()`, `window_bed_to_contig()` (forward **and** RC, `win_len = win_end - win_start + 1`, 1-based faidx headers → true 0-based contig BED) | `python3 -m src.coords` (self-test incl. round trip + reduction to Rule 1) and 10 doctests |
+| 5 | **Rule 4** documented (module docstring + memory bank): absent `.rev.bed` + `exit=0` ⇒ 0 reverse units, because `publish()` skips 0-byte files and `andro` exits 0 on "no unit" | `src/coords.py` docstring, `systemPatterns.md` §3.3b |
+| 6 | `src/build_batch_tasks.py` → **`results/qc/batch_tasks.tsv`** (462 dense task ids from `manifest.tsv`, 4 references excluded, 412.7 GB) + `--status` / `--lookup`; defines the `.done` marker contract | `python3 -m src.build_batch_tasks` → "462 → task_id 1..462, integrity OK" |
+| 7 | **`scripts/02_andro_array.pbs`** — PBS array `#PBS -J 1-462%30`, `select=1:ncpus=2:mem=8gb:scratch_local=8gb`, `walltime=02:00:00`, idempotent `.done` skip, per-task timing/screen JSON/failure markers, 0-window tasks recorded as 0 units instead of failing | `bash -n` clean; `DRY_RUN=1 TASK_ID=1` resolves `HG00097_hap1` (EUR) |
+| 8 | `scripts/lib/rdna_tools.sh` — one shared tool resolver (`rdna_init`, `rdna_resolve_minimap2`, `rdna_banner`) for stage ≥ 2 jobs | sourced by `02_andro_array.pbs` |
+| 9 | **End-to-end test of the array script** on synthetic bgzf assemblies (fwd+RC array / forward-only array), 2 tasks, marker assertions, idempotent rerun | `scripts/diagnostics/test_stage2_array.sh` → fwd 3 / rev 3 (both BEDs) and fwd 3 / rev 0 (no `.rev.bed`), skip on rerun; `logs/test_stage2_array.txt` |
+| 10 | `01_pilot_andro.pbs` now passes `--min-aln-len` explicitly (default 2000) | `bash -n` clean |
+
+### 📊 Measured (pilot job 26260483, `HG00097_hap1`)
+| Step | Wall | Peak RSS | Rows | Units |
+|---|---|---|---|---|
+| `screen_minimap2` | 259.7 s | 5.5 GB | 287,243 | – |
+| `screen_windows` (old) | 1.5 s | 20 MB | 3,562 | 11,572 hits / 3,561 windows / 7,536 Mb |
+| `extract_windows` (old) | 57.0 s | 16 MB | 125.6 M | 7.66 GB FASTA, scratch 16 G |
+| `andro_forward` | 1207.3 s | 1.6 GB | 5,187 | **194 (+)** |
+| `revcomp` | 200.0 s | 56 MB | – | 7.54 Gbp |
+| `andro_reverse` | 307.1 s | 132 MB | **0** | **0 (−)** (0-byte BED, exit 0 → Rule 4) |
+
+### ⚠️ Deviations / corrections
+1. The `andro` cost model (76.5 s/Mb) **badly overestimates** the windowed regime: 7.5 Gbp of windows
+   took 1,207 s ⇒ ≈ 160 s per Gbp. The model stays conservative for planning, but 2 h walltime per
+   task is ample once windows are merged.
+2. Merging is not cosmetic: on contig `JBIRDD010000049.1` the rDNA-like hits genuinely span the whole
+   contig, so post-merge windows still cover 84 % of *that* contig. Genome-wide totals will therefore be
+   larger than the 59 Mb mock figure — expected, and still ~15–25× below the 7.5 Gb the pilot extracted.
+3. `clean_scratch` refuses to run outside PBS ("We're out of a job!"); both scripts fall back to
+   `rm -rf "$STAGE"`, which is why local tests clean up correctly.
+
+### ⏭ Next
+1. User submits Stage 2 (`qsub scripts/02_andro_array.pbs`, `#PBS -J 1-462%30`).
+2. Stage 3 parsing with Rule 3 + Rule 2b → `results/tables/units_master.tsv`.
 
 | Item | Value |
 |---|---|

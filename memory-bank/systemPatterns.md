@@ -1,6 +1,6 @@
 # System Patterns — Architecture & Conventions
 
-> Last updated: 2026-12-01
+> Last updated: 2026-12-03 (Stage 1 pilot done, Stage 2 array ready)
 
 ## 1. Directory layout (workspace = `/storage/brno2/home/patrik-chupac/PV269/Project`)
 
@@ -9,15 +9,25 @@ Project/
 ├── .clineignore            # keeps sequences/alignments/results out of LLM context
 ├── .envs/andro/            # Project-local venv holding `andro==0.3` (NOT on cluster PATH)
 ├── memory-bank/            # projectbrief · systemPatterns · techContext · activeContext · progress
-├── scripts/                # .pbs job scripts + thin bash/Python drivers (user submits these)
-│   └── diagnostics/        # read-only environment/inventory probes (probe_*.sh)
+├── scripts/                # .pbs job scripts (the user submits them)
+│   ├── 01_pilot_andro.pbs  # Stage 1 pilot: ONE haplotype, forward + RC, per-step timing
+│   ├── 02_andro_array.pbs  # Stage 2: PBS array 1..462%30 over results/qc/batch_tasks.tsv
+│   ├── lib/rdna_tools.sh   # shared tool resolution (sourced by stage ≥ 2 scripts)
+│   └── diagnostics/        # read-only probes + local end-to-end tests (test_*.sh)
 ├── src/                    # reusable Python library code (parsers, stats, plotting)
+│   ├── config.py           # single source of truth: paths, tools, biology, vocab
+│   ├── coords.py           # Rules 1, 2, 2b, 3, 4 (coordinate algebra)
+│   ├── screen_contigs.py   # PAF -> 2 kb filter -> clusters -> padded MERGED windows
+│   ├── fasta_utils.py      # streaming revcomp (contig names/order preserved)
+│   ├── build_manifest.py   # metadata + filesystem -> results/qc/manifest.tsv (466 rows)
+│   └── build_batch_tasks.py# manifest -> results/qc/batch_tasks.tsv (462 dense task ids)
 ├── notebooks/              # exploratory analysis only, never the source of truth
 ├── results/
-│   ├── bed/                # per-haplotype `andro` BED output (lightweight, copied back from scratch)
+│   ├── bed/                # <sample>_<hap>.{fwd,rev}.bed + <sample>_<hap>.done markers
 │   ├── tables/             # TSV summaries: units_master, cnv_*, array_qc, stats_*
 │   ├── figures/            # publication-grade PNG/PDF
-│   └── qc/                 # mapping/PJ-DJ classification, alignment summaries
+│   └── qc/                 # manifest.tsv, batch_tasks.tsv, batch/<tag>.{timing,screen}.json,
+│                           # batch_failed.tsv, pilot_timing.tsv
 ├── logs/                   # PBS stdout/stderr + inventory probes (git-ignored)
 └── tmp/                    # scratch for local experiments (git-ignored)
 ```
@@ -65,6 +75,20 @@ No tool is global on the cluster except standard utils. Resolve in this order an
 | `samtools` | conda base `/storage/brno2/home/patrik-chupac/miniconda3/bin/samtools` (prints harmless libtinfo warnings) | see techContext |
 | Python stack | conda **base** python 3.14 (`pandas/numpy/scipy/statsmodels/matplotlib/seaborn` present) | see techContext |
 
+**In job scripts**: `src/config.py` is the source of truth and `scripts/lib/rdna_tools.sh` is the
+one helper that turns it into validated absolute paths:
+
+```bash
+. "$PROJECT/scripts/lib/rdna_tools.sh"
+rdna_init                 # PROJECT, PY, ANDRO, SAMTOOLS, BEDTOOLS, RDNA_REF + 1-thread BLAS
+rdna_resolve_minimap2     # absolute, executable minimap2 or a hard failure (exit=127 trap)
+rdna_banner "Stage 2 task $TASK_ID/462 -- $TAG"
+```
+
+`01_pilot_andro.pbs` keeps an inline copy of the minimap2 resolution (that script is validated);
+every later stage sources the library. Never let `minimap2` degrade to a bare name — job
+26260150 died exactly that way.
+
 ### 3.3 Strand-aware annotation (RQ2)
 `andro` only detects **forward-orientation** units relative to `KY962518-ROT`. Pattern:
 1. Extract rDNA-positive contigs (from a cheap forward pass / k-mer screen).
@@ -110,20 +134,70 @@ both orientations (converted starts `27,763 / 72,601 / 117,439`) and yields
 > (`coords.anchor_spacings`). `RDNA` intervals are trustworthy only for the edge
 > unit of the pass that produced them.
 
+**Rule 3 — window frame → contig frame (Stage 2 offsets).** Windows are extracted with
+`samtools faidx -r window_ids.txt asm.fa.gz`, which renames every record to
+`<contig>:<win_start>-<win_end>` **1-based, inclusive**; `andro` reports that string as `chrom` and
+emits **window-local** coordinates. Convert with `coords.window_bed_to_contig()`:
+
+```
+win_len    = win_end - win_start + 1        # from the header
+win_start0 = win_start - 1                  # 0-based offset
+
+forward : fwd_start = win_start0 + local_start     fwd_end = win_start0 + local_end
+RC pass : fwd_start = win_start0 + (win_len - local_end)
+          fwd_end   = win_start0 + (win_len - local_start)
+```
+
+`coords.parse_window_name()` parses the header into `WindowRef(contig, win_start, win_end)` with
+`win_len`/`region` properties. A window covering the whole contig reduces exactly to Rule 1
+(asserted in `python3 -m src.coords`). Real example: header
+`HG00097#1#CM094072.1:1134717-3288327` ↔ BED window `1134716-3288327`; treating `1134717` as
+0-based shifts everything by one base, and `win_len = end - start` shifts RC coordinates back.
+
+> `src/screen_contigs.py` therefore writes `window_id` **as the faidx region string** (1-based
+> inclusive), so `windows.bed`, `window_ids.txt` and `andro`'s `chrom` all agree.
+
+**Rule 4 — an absent `.rev.bed` means ZERO reverse units, not a failed task.** `publish()` skips
+0-byte files and `andro` exits `0` when a pass finds no unit (verified: the RC pass of
+`HG00097_hap1` wrote 0 bytes with `exit=0`).
+
+```
+.fwd.bed present + .rev.bed absent + exit 0  =>  rev_units = 0
+.fwd.bed absent and no .done marker          =>  task FAILED
+```
+
+The Stage 2 `<sample>_<hap>.done` marker records `fwd_units`/`rev_units` explicitly, so downstream
+code never has to guess from file presence.
+
 ### 3.3c Cost-driven design: screen before you annotate
-`andro` costs ≈ **5 s + 76.5 s per Mb** (measured: 44.8 kb→8.4 s, 134 kb→15.4 s,
-538 kb→46.2 s). A 3.03 Gbp haplotype therefore needs **~65 h per strand pass**
-(~130 h for both) — 10× over a 6 h walltime, ~60,000 CPU-hours for 462 haplotypes.
-Hence the pipeline **never annotates a whole assembly**:
+`andro` costs ≈ **5 s + 76.5 s per Mb** on small inputs (44.8 kb→8.4 s, 134 kb→15.4 s,
+538 kb→46.2 s). A 3.03 Gbp haplotype therefore needs **~65 h per strand pass** (~130 h for both)
+— 10× over a 6 h walltime, ~60,000 CPU-hours for 462 haplotypes. Hence the pipeline **never
+annotates a whole assembly**:
 
 ```
-minimap2 -x asm20 (assembly vs KY962518-ROT)  ->  merge hits into padded windows
-   ->  samtools faidx -r windows (bgzf random access, seconds, no 3 GB decompress)
-   ->  andro forward + RC on the windows only
+minimap2 -x asm20 (assembly vs KY962518-ROT)
+   -> drop hits with alignment block < 2 kb            (k-mer noise, no rDNA signal)
+   -> cluster hits <= 200 kb apart                      (one array = one cluster)
+   -> pad each cluster by +/-1 Mb and clamp to the contig
+   -> MERGE overlapping/adjacent padded intervals       (one array = ONE window)
+   -> samtools faidx -r windows (bgzf random access, seconds, no 3 GB decompress)
+   -> andro forward + RC on the windows only
 ```
 
-`src/screen_contigs.py` implements the PAF→window step (`MODE=window`, the pilot
-default). `MODE=full` exists only for synthetic tests.
+**The merge step is mandatory** — job 26260483 skipped it and produced 3,561 overlapping windows
+covering 7,536 Mb (248 % of a 3.03 Gbp genome) with scratch at its 16 GB limit. Post-fix
+measurements:
+
+| Case | Windows | Window bp | Note |
+|---|---|---|---|
+| Pilot, before | 3,561 | 7,536 Mb (248 % of genome) | `screen_minimap2` 260 s, `extract_windows` 57 s, 7.66 GB FASTA |
+| Mock regression (`test_screen_merge.sh`) | 1,174 → **50** | 2,325 Mb (220 % of genome) → **59 Mb (5.6 %)** | reproduces the pilot's hit spacing |
+| Real contig `JBIRDD010000049.1` (129.9 Mb) | 151 → **16** | 314 Mb (242 % of contig) → **109 Mb (84 %)** | real minimap2 output; hits genuinely span that contig |
+
+`src/screen_contigs.py` implements steps 1–5 (`MODE=window`, the default in both PBS scripts);
+`MODE=full` exists only for synthetic tests. `max_window` (20 Mb) is a guard rail that **tiles** a
+pathological merged window instead of dropping its outer hits.
 
 ### 3.4 Naming & key conventions
 - Assembly file: `{sample}_{hap1|hap2|pat|mat}_hprc_r2_v{ver}.fa.gz` — **two disjoint naming cohorts**
@@ -131,18 +205,51 @@ default). `MODE=full` exists only for synthetic tests.
 - Internal FASTA header: `{sample}#{1|2}#{ACCESSION}` — the middle token is **always 1/2**
   (`pat` files → `#1#`, `mat` files → `#2#`), so it maps cleanly onto the filename cohort.
 - Canonical haplotype label in tables: `hap1` := `pat`; `hap2` := `mat`.
-- BED output per haplotype: `results/bed/{sample}_{hap}.bed` (+ `.dotplot.png` when `--plot` is used).
+- BED output per haplotype: `results/bed/{sample}_{hap}.fwd.bed` (strand `+`) and
+  `results/bed/{sample}_{hap}.rev.bed` (RC frame, strand `-`), plus the `{sample}_{hap}.done`
+  marker. `.rev.bed` may legitimately be **absent** (0 reverse units — Rule 4).
+- Screening windows: `results/qc/batch/{tag}.screen.json` + `windows.bed`/`window_ids.txt` while the
+  task runs; `window_id` is the faidx region `<contig>:<start>-<end>` (1-based, inclusive).
 - Primary analysis keys: `(sample_id, hap, contig)`; derived: `array_id`, `chr`.
 
 ### 3.5 Fault tolerance
-- Batch = PBS **job array**, one haplotype per task (`-t 1-N%M` throttling).
-- Per-task `set -o pipefail` + explicit `[ -s out.bed ]` checks; failures logged to `results/qc/failed_tasks.tsv`
-  and re-submitted as a second, smaller array. Never let one bad assembly kill the batch.
+- Batch = **one PBS Pro job array**, one haplotype per task, densely indexed:
+  `#PBS -J 1-462%30` (`-J X-Y[:Z][%max_subjobs]`, verified against `qsub` 23.06.06 / `man qsub`).
+  A command-line `-J` overrides the directive, so chunked runs need no script edit.
+- The task table `results/qc/batch_tasks.tsv` (`python3 -m src.build_batch_tasks`) maps
+  `$PBS_ARRAY_INDEX` → `task_id` → `sample_id/hap/tag/path`; the job looks the row up **by column
+  name** (`awk`), never by field position.
+- **Idempotent**: a task whose `results/bed/<tag>.done` exists exits `0` immediately, so a rerun
+  (or a second array) only processes missing/failed tasks. `FORCE=1` redoes one task.
+- Per-task artefacts (no shared append races): `results/qc/batch/<tag>.timing.tsv`,
+  `<tag>.screen.json`, `<tag>.failed`. Failures are additionally appended to
+  `results/qc/batch_failed.tsv`.
+- A task that screens **zero** windows is a legitimate result (0 units), not a failure:
+  `src.screen_contigs` exits 3 and the job writes a 0/0 marker instead of dying.
+- Never let one bad assembly kill the batch: `set -euo pipefail` + explicit `[ -s out ]` checks,
+  a `FAILED_STEP` variable that names the failing step in the failure marker, and `cleanup` in an
+  `EXIT` trap that publishes only on success.
 - `--partial` runs live only in isolated, retry-wrapped loops over candidate contigs.
 
-### 3.6 Reproducibility
+### 3.6 Marker contract (`results/bed/<tag>.done`)
+Two tab-separated lines, header + one data row (`src.build_batch_tasks.MARKER_COLUMNS`):
+
+```
+tag sample_id hap task_id fwd_units rev_units total_units n_windows window_bp \
+    fwd_bed_bytes rev_bed_bytes task_exit job_id completed_utc
+```
+
+Aggregate everything with `awk -F'\t' 'FNR==1{next} {print}' results/bed/*.done`, or use
+`python3 -m src.build_batch_tasks --status` (done / pending / failed + unit totals).
+
+### 3.7 Reproducibility
 - Every result table gets a `run_id` / timestamp and the exact command line in a sidecar `.cmd` file.
 - Seeds fixed for any resampling; versions recorded in `results/qc/tool_versions.txt`.
+- Every screening rule has an executable regression test:
+  `python3 -m src.screen_contigs --self-test`, `python3 -m src.coords`,
+  `bash scripts/diagnostics/test_screen_merge.sh` (mock PAF, old vs new),
+  `bash scripts/diagnostics/test_screen_real_contig.sh` (real contig before/after),
+  `bash scripts/diagnostics/test_stage2_array.sh` (full array script, synthetic, no cluster).
 
 ## 4. Anti-patterns (do not do)
 - ❌ Reading `.fa/.bam/.paf` into context or into `git`.

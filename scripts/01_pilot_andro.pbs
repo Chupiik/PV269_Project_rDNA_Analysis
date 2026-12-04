@@ -20,10 +20,18 @@
 # Everything heavy happens in $SCRATCHDIR and is cleaned by `clean_scratch`.
 # The read-only HPRC data directory is never written to.
 #
+# Tools (resolved in section 2b, from src/config.py):
+#   minimap2  -> /storage/brno2/home/patrik-chupac/miniconda3/envs/pv269/bin/minimap2
+#               (2.31-r1302; that directory is also prepended to $PATH), else
+#               `module add minimap2/2.22-gcc-10.2.1-ppphn7y`, else PATH.
+#               Worker nodes have NO minimap2 by default -- job 26260150 died in
+#               `screen_minimap2` with exit=127 because of exactly that.
+#
 # SUBMIT (from the Project directory):
 #   qsub scripts/01_pilot_andro.pbs
 #   qsub -v SAMPLE=HG00097,HAP=hap1 scripts/01_pilot_andro.pbs      # explicit
 #   qsub -v KEEP_FASTA=0 scripts/01_pilot_andro.pbs                 # less scratch
+#   qsub -v MINIMAP2_BIN=/abs/path/to/minimap2 scripts/01_pilot_andro.pbs
 #
 # MONITOR:
 #   qstat -u $USER ; tail -f logs/rdna_pilot.o<jobid>
@@ -146,15 +154,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
-record() {  # step wall rss rc out_file rows units note
+record() {  # step wall rss rc out_file out_bytes out_rows units note
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$SAMPLE" "$HAP" "$1" "$2" "${3:-NA}" "$4" "${5:-}" "${6:-0}" "${7:-0}" "${8:-0}" "${9:-}" \
+        "$SAMPLE" "$HAP" "$1" "$2" "${3:-NA}" "$4" "${5:-}" "$6" "$7" "$8" "${9:-}" \
         >> "$TIMING"
 }
 
 run_step() {  # run_step <step> <expected_output_file> <cmd...>
     local step="$1" outfile="$2"; shift 2
-    local t0 t1 rc elapsed rss bytes=0 rows=0 units=0 note=""
+    local t0 t1 rc elapsed rss bytes=0 rows=0 units=0 note="" t_line=""
     t0=$(date +%s)
     set +e
     /usr/bin/time -f '%e %M' -o "$STAGE/.time_${step}" "$@"
@@ -164,9 +172,19 @@ run_step() {  # run_step <step> <expected_output_file> <cmd...>
     elapsed=$(( t1 - t0 ))
     rss="NA"
     if [ -s "$STAGE/.time_${step}" ]; then
-        read -r t_elapsed t_rss < "$STAGE/.time_${step}" || true
-        [ -n "${t_elapsed:-}" ] && elapsed="$t_elapsed"
-        [ -n "${t_rss:-}" ] && rss="$t_rss"
+        # GNU time writes its diagnostics (e.g. "Command exited with non-zero
+        # status 127") as EXTRA lines *before* the '%e %M' measurement, so the
+        # numbers we want are on the LAST line. Reading the first line put
+        # `wall=Commands rss=exited with non-zero status 127KB` into the table
+        # for job 26260150; only accept a line that is exactly "<secs> <kbytes>".
+        t_line=$(tail -n 1 "$STAGE/.time_${step}" 2>/dev/null || true)
+        if [[ "$t_line" =~ ^([0-9]+([.][0-9]+)?)[[:space:]]+([0-9]+)$ ]]; then
+            elapsed="${BASH_REMATCH[1]}"
+            rss="${BASH_REMATCH[3]}"
+        else
+            echo "[$(date -u +%H:%M:%S)] WARNING: $step: unparsable timing line" \
+                 "'$t_line' -> keeping wall=${elapsed}s rss=NA" >&2
+        fi
     fi
     if [ -f "$outfile" ]; then
         bytes=$(stat -c %s "$outfile")
@@ -174,10 +192,79 @@ run_step() {  # run_step <step> <expected_output_file> <cmd...>
         units=$(awk -F'\t' '$4=="RDNA"{n++} END{print n+0}' "$outfile")
     fi
     [ "$rc" -ne 0 ] && note="STEP FAILED"
-    record "$step" "$elapsed" "$rss" "$rc" "$(basename "$outfile")" "$rows" "$units" "$note"
+    record "$step" "$elapsed" "$rss" "$rc" "$(basename "$outfile")" \
+           "$bytes" "$rows" "$units" "$note"
     echo "[$(date -u +%H:%M:%S)] $step: exit=$rc wall=${elapsed}s rss=${rss}KB rows=$rows units=$units"
     return "$rc"
 }
+
+resolve_minimap2() {  # guarantee that $MINIMAP2 is an executable ABSOLUTE path
+    # Job 26260150 failed here: the worker node had no minimap2 on PATH and
+    # src.config fell back to the bare string "minimap2" -> exit=127.
+    # Order: $MINIMAP2_BIN -> src.config resolution -> `module add` -> PATH.
+    local cand ver dir
+    for cand in "${MINIMAP2_BIN:-}" "$MINIMAP2"; do
+        [ -n "$cand" ] || continue
+        case "$cand" in /*) ;; *) continue ;; esac   # reject bare names outright
+        if [ -x "$cand" ]; then
+            MINIMAP2="$cand"
+            export MINIMAP2_BIN="$MINIMAP2"            # children inherit the choice
+            dir=$(dirname "$MINIMAP2")
+            export PATH="$dir:$PATH"                   # pv269/bin on PATH as well
+            ver=$("$MINIMAP2" --version 2>/dev/null | head -n 1 || true)
+            echo "[$(date -u +%H:%M:%S)] minimap2: $MINIMAP2 (version ${ver:-unknown})"
+            return 0
+        fi
+    done
+
+    # MetaCentrum module (minimap2 2.22-r1101). `module` is a shell function, so
+    # it is probed first and its failure is kept out of `set -e`.
+    if [ -n "${MINIMAP2_MODULE:-}" ] && command -v module >/dev/null 2>&1; then
+        if module add "$MINIMAP2_MODULE" >/dev/null 2>&1; then
+            cand=$(command -v minimap2 2>/dev/null || true)
+            if [ -n "$cand" ] && [ -x "$cand" ]; then
+                MINIMAP2="$cand"
+                export MINIMAP2_BIN="$MINIMAP2"
+                echo "[$(date -u +%H:%M:%S)] minimap2: $MINIMAP2 (module $MINIMAP2_MODULE)"
+                return 0
+            fi
+        fi
+        echo "WARNING: 'module add $MINIMAP2_MODULE' did not provide minimap2" >&2
+    fi
+
+    cand=$(command -v minimap2 2>/dev/null || true)
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+        MINIMAP2="$cand"
+        export MINIMAP2_BIN="$MINIMAP2"
+        echo "[$(date -u +%H:%M:%S)] minimap2: $MINIMAP2 (from PATH)"
+        return 0
+    fi
+
+    echo "ERROR: no executable minimap2 found on this node." >&2
+    echo "       tried: '${MINIMAP2:-<unset>}', \$MINIMAP2_BIN='${MINIMAP2_BIN:-<unset>}'," >&2
+    echo "              module '${MINIMAP2_MODULE:-<unset>}', and PATH." >&2
+    echo "       fix  : qsub -v MINIMAP2_BIN=/abs/path/to/minimap2 ... , or make sure" >&2
+    echo "              /storage/brno2/home/patrik-chupac/miniconda3/envs/pv269/bin/minimap2 exists." >&2
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# 2b. Resolve the toolchain BEFORE staging anything
+#
+#     Worker nodes have no minimap2 on the default PATH (job 26260150 died in
+#     `screen_minimap2` with exit=127). src.config now prefers the absolute
+#     pv269 conda path; if that is ever missing we fall back to
+#     `module add minimap2/2.22-gcc-10.2.1-ppphn7y`, and only then give up.
+#     $MINIMAP2_BIN is exported, so every child (bash -c, python -m ...) agrees.
+# ---------------------------------------------------------------------------
+MINIMAP2_MODULE=$("$PY" -c 'from src.config import MINIMAP2_MODULE; print(MINIMAP2_MODULE)')
+MINIMAP2=$("$PY" -c 'from src.config import MINIMAP2_BIN; print(MINIMAP2_BIN)')
+SAMTOOLS=$("$PY" -c 'from src.config import SAMTOOLS_BIN; print(SAMTOOLS_BIN)')
+RDNA_REF=$("$PY" -c 'from src.config import ANDRO_REFERENCE; print(ANDRO_REFERENCE)')
+resolve_minimap2 || { echo "ERROR: minimap2 unavailable -> aborting before staging" >&2; exit 2; }
+[ -s "$RDNA_REF" ] || { echo "ERROR: rDNA reference missing: $RDNA_REF" >&2; exit 2; }
+echo "[$(date -u +%H:%M:%S)] samtools: $SAMTOOLS"
+echo "[$(date -u +%H:%M:%S)] rDNA ref: $RDNA_REF"
 
 # ---------------------------------------------------------------------------
 # 3. Stage the inputs into node-local scratch (never compute off /storage)
@@ -204,10 +291,10 @@ LOCAL_FAI="$STAGE/$(basename "$FAI")"
 # ---------------------------------------------------------------------------
 MODE="${MODE:-window}"
 FLANK="${FLANK:-1000000}"        # padding around each hit cluster, bp
-MINIMAP2=$("$PY" -c 'from src.config import MINIMAP2_BIN; print(MINIMAP2_BIN)')
-SAMTOOLS=$("$PY" -c 'from src.config import SAMTOOLS_BIN; print(SAMTOOLS_BIN)')
-RDNA_REF=$("$PY" -c 'from src.config import ANDRO_REFERENCE; print(ANDRO_REFERENCE)')
+MIN_ALN_LEN="${MIN_ALN_LEN:-2000}"   # PAF alignment block length filter, bp
 NCPUS="${PBS_NCPUS:-2}"
+# $MINIMAP2, $MINIMAP2_MODULE, $SAMTOOLS and $RDNA_REF were resolved (and
+# $MINIMAP2_BIN exported) in section 2b, before anything heavy was staged.
 
 if [ "$MODE" = "window" ]; then
     echo "[$(date -u +%H:%M:%S)] MODE=window (screen -> extract -> annotate)"
@@ -217,11 +304,15 @@ if [ "$MODE" = "window" ]; then
         bash -c "'$MINIMAP2' -x asm20 -N 200 -p 0.1 -t $NCPUS '$RDNA_REF' '$GZ_LOCAL' > '$HITS'"
 
     WINDOWS="$STAGE/windows.bed"
+    # 2 kb alignment-block filter + merged overlapping padded windows: the first
+    # pilot run (26260483) produced 3,561 overlapping windows / 7,536 Mb because
+    # the padding was applied but the padded intervals were never merged.
     run_step "screen_windows" "$WINDOWS" \
         env PYTHONPATH="$PROJECT" "$PY" -m src.screen_contigs "$HITS" \
             --fai "$LOCAL_FAI" --out "$WINDOWS" \
             --summary "$STAGE/screen_summary.json" \
-            --ids "$STAGE/window_ids.txt" --flank "$FLANK"
+            --ids "$STAGE/window_ids.txt" --flank "$FLANK" \
+            --min-aln-len "${MIN_ALN_LEN:-2000}"
     echo "----- window table -----"; cat "$WINDOWS"
 
     ANNOT="$STAGE/${TAG}.windows.fa"

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import warnings
 from pathlib import Path
 
 # --------------------------------------------------------------------------- #
@@ -42,10 +43,41 @@ SAMPLE_METADATA = METADATA_DIR / "hprc_release2_sample_metadata.csv"
 CHM13_FASTA = ASSEMBLY_DIR / "chm13v2.0_maskedY_rCRS.fa.PanSN.fa.gz"
 
 # --------------------------------------------------------------------------- #
-# Tools -- resolution order: env var -> Project-local venv -> PATH
+# Tools -- resolution order: env var -> Project-local venv -> conda env -> PATH
 # --------------------------------------------------------------------------- #
-def _resolve_tool(env_var: str, candidates: list[Path], name: str) -> str:
-    """Resolve a tool to an absolute path, preferring an explicit env override."""
+#: Absolute paths of the conda environments we depend on. These are hard-coded
+#: on purpose and are tried *before* anything derived from ``Path.home()``:
+#: inside a PBS job ``$HOME`` is not guaranteed to be the login-shell home, so
+#: ``Path.home()/miniconda3/...`` can silently miss and the tool then degrades to
+#: a bare name that does not exist on a worker node. That is exactly how the
+#: Stage 1 pilot (job 26260150) died in ``screen_minimap2`` with
+#: ``exit=127`` / ``bash: line 1: minimap2: command not found``.
+CONDA_BASE_BIN = Path("/storage/brno2/home/patrik-chupac/miniconda3/bin")
+#: `pv269` conda env -- exists only to provide minimap2 (2.31-r1302).
+CONDA_PV269_BIN = Path("/storage/brno2/home/patrik-chupac/miniconda3/envs/pv269/bin")
+
+#: MetaCentrum module providing minimap2 2.22-r1101, used by PBS jobs as a
+#: fallback when the conda binary above is unavailable (single source of truth
+#: for the module string; scripts read it from here).
+MINIMAP2_MODULE = "minimap2/2.22-gcc-10.2.1-ppphn7y"
+
+
+def _resolve_tool(
+    env_var: str,
+    candidates: list[Path],
+    name: str,
+    *,
+    warn_on_bare: bool = False,
+) -> str:
+    """Resolve a tool to an absolute path, preferring an explicit env override.
+
+    Resolution order: ``$<env_var>`` -> ``candidates`` (absolute paths first)
+    -> ``shutil.which(name)``. If nothing is found the bare ``name`` is returned
+    so the caller fails loudly later (bedtools is legitimately bare: PBS jobs
+    ``module add`` it). Tools that must never be bare on a worker node pass
+    ``warn_on_bare=True``, which emits a :class:`RuntimeWarning` instead of
+    failing silently.
+    """
     override = os.environ.get(env_var)
     if override:
         return override
@@ -53,13 +85,25 @@ def _resolve_tool(env_var: str, candidates: list[Path], name: str) -> str:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
     found = shutil.which(name)
-    return found if found else name  # let the caller fail loudly later
+    if found:
+        return found
+    if warn_on_bare:
+        warnings.warn(
+            f"{name}: no executable found via ${env_var}, "
+            f"[{', '.join(str(c) for c in candidates)}] or PATH -- returning the "
+            f"bare name {name!r}, which fails with exit=127 on compute nodes that "
+            f"do not have it on PATH. `module add {name}` or set ${env_var}.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return name
 
 
 ANDRO_BIN = _resolve_tool(
     "ANDRO_BIN",
     [
         PROJECT_DIR / ".envs" / "andro" / "bin" / "andro",
+        CONDA_BASE_BIN / "andro",
         Path.home() / "miniconda3" / "bin" / "andro",
     ],
     "andro",
@@ -68,16 +112,23 @@ ANDRO_BIN = _resolve_tool(
 MINIMAP2_BIN = _resolve_tool(
     "MINIMAP2_BIN",
     [
+        CONDA_PV269_BIN / "minimap2",
         Path.home() / "miniconda3" / "envs" / "pv269" / "bin" / "minimap2",
+        CONDA_BASE_BIN / "minimap2",
         Path.home() / "miniconda3" / "bin" / "minimap2",
     ],
     "minimap2",
+    warn_on_bare=True,   # a bare "minimap2" is what killed job 26260150
 )
 
 SAMTOOLS_BIN = _resolve_tool(
     "SAMTOOLS_BIN",
-    [Path.home() / "miniconda3" / "bin" / "samtools"],
+    [
+        CONDA_BASE_BIN / "samtools",
+        Path.home() / "miniconda3" / "bin" / "samtools",
+    ],
     "samtools",
+    warn_on_bare=True,
 )
 
 #: bedtools is provided by the module ``bedtools2/2.30.0-gcc-10.2.1-5acjqve``;
@@ -146,3 +197,35 @@ def superpopulation(population_abbreviation: str) -> str:
     if key in UNASSIGNED_POPULATIONS:
         return "unassigned"
     return SUPERPOP_MAP.get(key, "unassigned")
+
+
+# --------------------------------------------------------------------------- #
+# Self-check: `PYTHONPATH=. python -m src.config` prints the resolved tool paths
+# --------------------------------------------------------------------------- #
+def _tool_table() -> list[tuple[str, str]]:
+    """Return ``(constant, resolved value)`` pairs for every resolved tool."""
+    return [
+        ("ANDRO_BIN", ANDRO_BIN),
+        ("MINIMAP2_BIN", MINIMAP2_BIN),
+        ("SAMTOOLS_BIN", SAMTOOLS_BIN),
+        ("BEDTOOLS_BIN", BEDTOOLS_BIN),
+        ("ANDRO_REFERENCE", str(ANDRO_REFERENCE)),
+        ("MINIMAP2_MODULE", MINIMAP2_MODULE),
+    ]
+
+
+if __name__ == "__main__":  # pragma: no cover - manual diagnostics only
+    print(f"{'constant':16s} {'status':9s} value")
+    for _const, _value in _tool_table():
+        if _const.endswith("_MODULE"):
+            _status = "module"
+        elif not os.path.isabs(_value):
+            _status = "bare name"      # only OK inside a job that module-loads it
+        elif _const.endswith(("_REFERENCE", "_FASTA")):
+            _status = "ok" if Path(_value).is_file() else "MISSING"
+        elif Path(_value).is_file() and os.access(_value, os.X_OK):
+            _status = "ok"
+        else:
+            _status = "MISSING"
+        print(f"{_const:16s} {_status:9s} {_value}")
+

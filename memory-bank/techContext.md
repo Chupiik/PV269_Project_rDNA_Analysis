@@ -162,6 +162,33 @@ ITU 3, MXL 2, **ASL 1**, **MKK 1**, `N/A` 4.
 **Rule 2 (unit length):** internal `unit_len[i] = start[i+1] - start[i]`; `end - start` valid only for the final unit.
 **Rule 2b (critical):** after Rule 1 the extended `RDNA` interval becomes the one with the *smallest* start, so naive start spacing on RC data is wrong (`[72601, 44838, 17075]` instead of `[44838, 44838]`). **Measure spacing on `45S` anchor starts** — correct in both orientations. Implemented in `src/coords.py` (`anchor_spacings`, `rc_interval_to_forward`, `unit_lengths`).
 
+## 4.6 Stage 1 pilot measured (job 26260483, `HG00097_hap1`, 3.03 Gbp, 16 GB scratch, 6 h)
+| Step | Wall | Peak RSS | Output |
+|---|---|---|---|
+| `stage_copy` (`.fa.gz` → scratch) | 3.8 s | 2.7 MB | 0.90 GB |
+| `screen_minimap2` (`-x asm20 -N 200 -p 0.1 -t 2`) | 259.7 s | 5.5 GB | 287,243 PAF lines (41.6 MB) |
+| `screen_windows` | 1.5 s | 20 MB | **3,561 overlapping windows / 7,536 Mb (248 % of the genome)** ← the bug |
+| `extract_windows` (`samtools faidx -r`) | 57.0 s | 16 MB | 7.66 GB FASTA (125.6 M lines) |
+| `andro_forward` | **1207.3 s** | 1.6 GB | 5,187 rows, **194 `RDNA` units (+) on 48 window records** |
+| `revcomp` | 200.0 s | 56 MB | 7.54 Gbp |
+| `andro_reverse` | 307.1 s | 132 MB | **0 rows → 0-byte `.rev.bed`, exit 0** (Rule 4) |
+
+**Cost model correction.** The 76.5 s/Mb figure comes from ≤0.6 Mb inputs. On 7.5 Gbp of *windowed*
+input `andro` ran at ≈ **160 s per Gbp** (both passes ≈ 1,514 s), i.e. the model overestimates by ~400×.
+Keep the model for whole-genome "do not do this" projections, but walltime planning for Stage 2 uses
+the measured figures: after the merge fix a 3 Gbp haplotype needs roughly 0.1–0.5 Gbp of windows, i.e.
+minutes, not hours.
+
+**Post-fix window counts.** Mock PAF reproducing the pilot's hit spacing: 1,174 → **50 windows**
+(2,325 Mb → **59 Mb**). Real contig `HG00097#1#JBIRDD010000049.1`: 151 → **16 windows**
+(314 Mb → **109 Mb**, that contig really is full of rDNA-like sequence).
+
+**Rule 3 (window frame).** `samtools faidx -r` headers are `<contig>:<win_start>-<win_end>`,
+**1-based inclusive**, and that exact string is `andro`'s `chrom`; the coordinates it writes are
+window-local. Convert with `coords.window_bed_to_contig()`:
+`win_len = win_end - win_start + 1`, `win_start0 = win_start - 1`;
+forward `fwd = win_start0 + local`, RC `fwd = win_start0 + (win_len - local_end .. win_len - local_start)`.
+
 ## 5. Safe vs. forbidden commands for the agent
 | ✅ Safe (read-only / tiny) | ❌ Forbidden |
 |---|---|
