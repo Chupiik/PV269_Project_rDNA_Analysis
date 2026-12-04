@@ -153,3 +153,69 @@ git push -u origin main     # prompts for username + PAT as password
 > Reminder for the future: keep `git add -A` safe by never relaxing `.gitignore` — the venv alone
 > would add ~344 MB and raw assemblies would be catastrophic.
 
+
+---
+
+## 2026-12-04 — Session 4: Stage 2 finished (462/462), reverse-strand proof, units table, Stage 3 built
+
+### ✅ Delivered
+| # | Item | Evidence |
+|---|---|---|
+| 1 | **Stage 2 closed out: 462/462 tasks, 0 failures** | `results/bed/*.done` (462 markers), `results/qc/batch/*.failed` empty |
+| 2 | **`src/parse_bed.py`** — BED → per-unit table using Rule 3 (`coords.window_bed_to_contig`) and Rule 2b (`coords.anchor_spacings` on `45S` starts), `coords.split_arrays` for `array_id`, manifest metadata join, `length_shifted` flag, marker/BED cross-check, `.cmd` provenance sidecar | `python3 -m src.parse_bed` → `results/tables/units_master.tsv` (11.9 MB, 5.1 s) |
+| 3 | **Reverse-strand round-trip validated on live data** — window→contig lift, `samtools faidx` slice of the `.fa.gz`, `minimap2 -x asm20` vs `KY962518-ROT` | `scripts/diagnostics/validate_reverse_roundtrip.py` → `results/qc/reverse_roundtrip.tsv`, **9/9 PASS** |
+| 4 | **CHM13 rDNA landmarks derived** for chr13/14/15/21/22 (`minimap2 -x asm20` of `KY962518-ROT` vs each whole chromosome) and frozen in `src/config.py` | `scripts/diagnostics/define_chm13_arrays.py` → `results/qc/chm13_rdna_arrays.tsv`, `config.CHM13_RDNA_ARRAYS` |
+| 5 | **`src/qc_and_assign.py`** — `Complete`/`Truncated` from DJ+PJ coverage, chromosome from a unique q-arm anchor, CNV scopes `array`/`haplotype_chr`/`haplotype`/`diploid_chr`/`diploid`, `--self-test`, `--tag`, `--merge`, `--out-dir`, `--summary`, `--dry-run` | `python3 -m src.qc_and_assign --self-test` (7 assertions incl. CNV bucketing) |
+| 6 | **`scripts/03_map_and_qc.pbs`** — per task: rDNA-contig union from both BEDs (Rule 4 safe) → `samtools faidx -r` extract → acrocentric CHM13 set via a scratch symlink + `faidx` (no 3.1 Gbp copy) → `minimap2 -x asm5` → `src.qc_and_assign`; idempotent `.done`, `.failed`, per-step timing | `bash -n` clean; `DRY_RUN=1 TASK_ID=1` resolves `HG00097_hap1` |
+| 7 | **`scripts/diagnostics/test_stage3_qc.sh`** — syntax, self-test, synthetic fixture end-to-end (4 arrays incl. Rule-4-style missing `.rev.bed`), `--merge` into a temp dir, PBS dry run, optional real-PAF check | run → **ALL CHECKS PASSED**, `logs/test_stage3_qc.txt` |
+| 8 | Stage 2 codebase committed (`src/`, `scripts/`, `scripts/diagnostics/validate_stage2_test.py`, `memory-bank/`) | `git log` — `12d1364` *feat(stage2): window-screened andro array, batch table, and validation* |
+
+### 📊 Stage 2 cohort totals (`results/tables/units_master.tsv`)
+| Quantity | Value |
+|---|---|
+| haplotypes with units | 462 |
+| forward (`+`) / reverse (`-`) units | **50,829 / 66** |
+| total repeat units | **50,895** |
+| tandem arrays / rDNA contigs | 13,523 / 13,340 |
+| reliable / edge-unreliable lengths | 50,884 / 11 |
+| canonical (abs Δ ≤ 1 kb) | 33,358 (65.6 %) |
+| length-shifted | 17,526 |
+| summed unit length | 2,189.8 Mb |
+
+### 🔬 Reverse-strand proof (the 66 `-` units)
+`scripts/diagnostics/validate_reverse_roundtrip.py` samples `-` units and, for each one,
+re-derives the window→contig interval with `coords.window_bed_to_contig()`, slices ±2 kb from the
+bgzf assembly with `samtools faidx`, and aligns the slice to `KY962518-ROT.fa` with
+`minimap2 -x asm20`. Every sampled unit came back on the **`-` strand with MAPQ 60** and a
+block of **44.2–49.3 kb** (canonical 44,838 bp), e.g.
+`HG02922_hap1` 45,299 bp / 93.5 % id, `HG03521_hap2` 45,126 bp / 97.2 % id,
+`HG03270_hap2` 45,132 bp / 98.8 % id, `NA20827_hap2` 49,262 bp / 85.7 % id.
+**9/9 PASS** (4 in the first run, 5 more in the extended run) → `results/qc/reverse_roundtrip.tsv`.
+
+### 🧭 Stage 3 reference landmarks (T2T-CHM13, 0-based half-open)
+| chr | rDNA array | span | DJ (telomeric, 380 kb) | PJ (centromeric, 207 kb) |
+|---|---|---|---|---|
+| chr13 | 5,770,551–9,347,981 | 3.58 Mb (~80 units) | 5,390,551–5,770,551 | 9,347,981–9,554,981 |
+| chr14 | 2,099,541–2,817,834 | 0.72 Mb (~16 units) | 1,719,541–2,099,541 | 2,817,834–3,024,834 |
+| chr15 | 2,506,446–4,707,425 | 2.20 Mb (~49 units) | 2,126,446–2,506,446 | 4,707,425–4,914,425 |
+| chr21 | 3,108,302–5,604,641 | 2.50 Mb (~56 units) | 2,728,302–3,108,302 | 5,604,641–5,811,641 |
+| chr22 | 4,793,798–5,720,638 | 0.93 Mb (~21 units) | 4,413,798–4,793,798 | 5,720,638–5,927,638 |
+
+### ⚠️ Deviations / corrections found this session
+1. **`--cs=short` is pure cost.** The first CHM13 alignment used it (223 s, 15.2 GB peak);
+   `src.qc_and_assign.read_paf` only reads PAF columns 1–12, so it was dropped → 148 s / 14.0 GB.
+   `-t 2` drops further to 10.3 GB but doubles wall time. PBS therefore asks for **24 GB**, not 16.
+2. **CNV `array` scope was collapsing rows.** Keying the bucket by `(scope, sample, hap, chr)`
+   merged every `acrocentric_unassigned` array into one row; the key now includes
+   `contig`+`array_id` (self-test has a two-twin regression for exactly this).
+3. **`best_chr_aln_bp` now sums query-side bp**, not `block_len`: repeat-bearing contigs align to
+   many targets and the old sum exceeded the contig length.
+4. **Only ~5 % of `HG00097_hap1` arrays are `Complete`** — not a classifier bug: 31 of 40 arrays
+   sit on **rDNA-only contigs (60–440 kb)**, so `contig_start_edge;contig_end_edge` is the honest
+   answer; the fixture test proves a real DJ+rDNA+PJ+q-arm contig classifies `Complete/chr14`.
+
+### ⏭ Next
+1. **User** submits `qsub scripts/03_map_and_qc.pbs` (`-J 1-462%20`).
+2. **Me**: `python3 -m src.qc_and_assign --merge` → `results/tables/{array_qc,cnv_summary}.tsv`,
+   then triage `Truncated` reasons and `acrocentric_unassigned` share per haplotype.
+3. Stage 4 statistics + figures A/B/C.

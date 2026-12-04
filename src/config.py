@@ -162,6 +162,36 @@ ACROCENTRIC_CHROMS = ("chr13", "chr14", "chr15", "chr21", "chr22")
 #: Label for complete arrays lacking a unique q-arm anchor (kept in totals).
 UNASSIGNED_LABEL = "acrocentric_unassigned"
 
+# --------------------------------------------------------------------------- #
+# Stage 3 -- T2T-CHM13 array landmarks (derived, see below)
+# --------------------------------------------------------------------------- #
+#: Distance from an rDNA array to the Distal Junction anchor (telomeric side).
+DJ_FLANK_LEN = 380_000
+#: Distance from an rDNA array to the Proximal Junction anchor (centromeric side).
+PJ_FLANK_LEN = 207_000
+#: Units whose length deviates from canonical by more than this are "shifted".
+CANONICAL_UNIT_TOLERANCE_BP = 1_000
+#: CHM13 rDNA array intervals, 0-based half-open ``(start, end)``.
+#: Derived with ``python3 scripts/diagnostics/define_chm13_arrays.py`` (minimap2
+#: ``-x asm20`` of KY962518-ROT vs each whole acrocentric chromosome); the arrays
+#: are all on the ``+`` strand and within 6 Mb of the p-arm telomere.
+#: Re-derivation table: ``results/qc/chm13_rdna_arrays.tsv``.
+CHM13_RDNA_ARRAYS: dict[str, tuple[int, int]] = {
+    "chr13": (5_770_551, 9_347_981),     #  3.58 Mb, ~80 units
+    "chr14": (2_099_541, 2_817_834),     #  0.72 Mb, ~16 units
+    "chr15": (2_506_446, 4_707_425),     #  2.20 Mb, ~49 units
+    "chr21": (3_108_302, 5_604_641),     #  2.50 Mb, ~56 units
+    "chr22": (4_793_798, 5_720_638),     #  0.93 Mb, ~21 units
+}
+#: Minimum length of a unique (MAPQ >= QARM_ANCHOR_MIN_MAPQ) q-arm alignment.
+QARM_ANCHOR_MIN_LEN = 100_000
+#: Minimum MAPQ for an alignment to count as "unique" (repeats map at MAPQ 0).
+QARM_ANCHOR_MIN_MAPQ = 20
+#: Contig end within this distance of an array edge => the array is truncated.
+TRUNCATION_MARGIN = 50_000
+
+
+
 #: andro BED feature that marks one repeat unit (level 0 in FEATURE_LEVEL).
 UNIT_FEATURE = "RDNA"
 #: Suffix andro appends to features of incomplete units (``--partial`` only).

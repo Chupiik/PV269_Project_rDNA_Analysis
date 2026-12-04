@@ -1,0 +1,414 @@
+#!/bin/bash
+# =============================================================================
+# 03_map_and_qc.pbs -- STAGE 3: assembly QC (Complete vs Truncated) + T2T-CHM13
+#                      chromosome assignment (chr13/14/15/21/22 or
+#                      acrocentric_unassigned) for every rDNA array.
+#
+# WHY THIS JOB EXISTS
+#   HPRC r2 contig headers are `SAMPLE#HAP#ACCESSION` -- there is no chromosome
+#   name anywhere in the assembly.  The only way to name the chromosome of an
+#   rDNA array is to align its contig to T2T-CHM13 and look for sequence that is
+#   *not* shared between the five acrocentrics: their p-arms and centromeres are
+#   near-identical (piecewise-duplicated satellite), so only a long, high-MAPQ
+#   alignment centromeric of the Proximal Junction (PJ) identifies the
+#   chromosome (src/qc_and_assign.py; landmarks derived by
+#   scripts/diagnostics/define_chm13_arrays.py and stored in src/config.py).
+#
+# WHAT RUNS PER TASK
+#   1. read the rDNA-positive contig names of this haplotype from its BED files
+#   2. samtools faidx -r  (bgzf random access) -> $SCRATCHDIR/<tag>.rdna.fa
+#      (only rDNA-positive contigs: a whole 3 Gbp haplotype would be wasteful)
+#   3. build the five acrocentric CHM13 chromosomes in $SCRATCHDIR
+#      (CHM13 ships as one 979 MB bgzf without .fai -> symlink + samtools faidx
+#      writes .fai/.gzi in scratch; the read-only data dir is never touched and
+#      no 3.1 Gbp copy is made)
+#   4. minimap2 -x asm5  chm13_acro.fa  vs  <tag>.rdna.fa  -> <tag>.paf
+#   5. python3 -m src.qc_and_assign --tag <tag> --paf <tag>.paf
+#      -> results/qc/array_qc/<tag>.array_qc.tsv, <tag>.cnv_summary.tsv
+#      -> results/qc/array_qc/<tag>.done  (idempotency marker)
+#
+# INPUT   results/qc/batch_tasks.tsv                (462 rows, Stage 2 table)
+#         results/tables/units_master.tsv           (`python3 -m src.parse_bed`)
+#         results/bed/<tag>.{fwd,rev}.bed           (Stage 2 output)
+#         $PBS_ARRAY_INDEX                          selects task_id 1..462
+#
+# OUTPUT  results/qc/array_qc/<tag>.array_qc.tsv      per-array QC shard
+#         results/qc/array_qc/<tag>.cnv_summary.tsv   per-array/hap/diploid CNV
+#         results/qc/array_qc/<tag>.timing.tsv        per-step wall + peak RSS
+#         results/qc/array_qc/<tag>.done              SUCCESS marker
+#         results/qc/array_qc/<tag>.failed            failure marker
+#
+#   The final tables results/tables/{array_qc,cnv_summary}.tsv are produced by
+#   merging the shards once the array has finished (cheap, login-node safe):
+#
+#       python3 -m src.qc_and_assign --merge
+#
+# SUBMIT (the human runs qsub; the agent never does):
+#   cd /storage/brno2/home/patrik-chupac/PV269/Project
+#   python3 -m src.parse_bed                      # MUST exist before Stage 3
+#   qsub scripts/03_map_and_qc.pbs                # uses #PBS -J 1-462%20
+#   qsub -J 1-50%10 scripts/03_map_and_qc.pbs     # chunked
+#   qsub -v FORCE=1 scripts/03_map_and_qc.pbs     # redo everything
+#   bash scripts/03_map_and_qc.pbs                # DRY_RUN=1 auto (no PBS)
+#
+# MONITOR / RESUME
+#   qstat -u $USER -J
+#   ls results/qc/array_qc/*.done | wc -l
+#   ls results/qc/array_qc/*.failed 2>/dev/null
+#   # a full resubmit is safe: finished tasks exit 0 immediately
+#
+# SIZING (measured locally on HG00097_hap1, the largest rDNA-contig set so far:
+#   39 contigs / 389 MB extracted; reference = the 411 Mb acrocentric set)
+#   minimap2 -x asm5 -t 4            148 s, 14.0 GB peak RSS
+#   minimap2 -x asm5 -t 2            288 s, 10.3 GB peak RSS
+#   minimap2 -x asm5 -t 4 --cs=short 223 s, 15.2 GB peak RSS  (cs is NOT used by
+#                                                              src.qc_and_assign)
+#   -> 4 cpus and mem=24gb give a comfortable margin over the 14 GB peak;
+#      samtools faidx extraction is ~1 min and the CHM13 .fai/.gzi build ~1 min.
+# =============================================================================
+#PBS -N rdna_qc
+#PBS -J 1-462%20
+#PBS -l select=1:ncpus=4:mem=24gb:scratch_local=10gb
+#PBS -l walltime=02:00:00
+#PBS -m ae
+#PBS -M chupacpatrik23@gmail.com
+#PBS -j oe
+#PBS -o /storage/brno2/home/patrik-chupac/PV269/Project/logs/
+
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# 0. Project + toolchain (same contract as 02_andro_array.pbs)
+# ---------------------------------------------------------------------------
+PROJECT="${PROJECT:-/storage/brno2/home/patrik-chupac/PV269/Project}"
+RDNA_LIB="$PROJECT/scripts/lib/rdna_tools.sh"
+if [ ! -r "$RDNA_LIB" ]; then
+    RDNA_LIB="$(cd "$(dirname "$0")" && pwd)/lib/rdna_tools.sh"
+fi
+[ -r "$RDNA_LIB" ] || { echo "ERROR: cannot read $RDNA_LIB" >&2; exit 2; }
+# shellcheck source=lib/rdna_tools.sh
+. "$RDNA_LIB"
+rdna_init
+
+TASKS="${TASKS:-$PROJECT/results/qc/batch_tasks.tsv}"
+UNITS="${UNITS:-$PROJECT/results/tables/units_master.tsv}"
+BEDDIR="${BEDDIR:-$PROJECT/results/bed}"
+SHARD_DIR="${SHARD_DIR:-$PROJECT/results/qc/array_qc}"
+FAILED_TSV="${FAILED_TSV:-$PROJECT/results/qc/array_qc_failed.tsv}"
+CHM13_SRC="${CHM13_SRC:-$( "$PY" -c 'from src.config import CHM13_FASTA; print(CHM13_FASTA)' )}"
+
+NCPUS="${PBS_NCPUS:-4}"
+FORCE="${FORCE:-0}"
+#: minimap2 preset for contig-vs-reference (asm5 = <5 % divergence, asm authors' default)
+PRESET="${PRESET:-asm5}"
+
+mkdir -p "$SHARD_DIR" "$PROJECT/logs"
+
+EXIT_STATE="fail"
+FAILED_STEP="init"
+
+
+# ---------------------------------------------------------------------------
+# 1. Helpers: timed step runner, atomic publish, markers, cleanup
+# ---------------------------------------------------------------------------
+record() {  # record step wall rss rc out_file out_bytes out_rows note
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$SAMPLE" "$HAP" "$1" "$2" "${3:-NA}" "$4" "${5:-}" "$6" "$7" "${8:-}" \
+        >> "$TIMING"
+}
+
+run_step() {  # run_step <step> <expected_output_file> <cmd...>
+    local step="$1" outfile="$2"; shift 2
+    local t0 t1 rc elapsed rss="NA" bytes=0 rows=0 note="" t_line=""
+    FAILED_STEP="$step"
+    t0=$(date +%s)
+    set +e
+    /usr/bin/time -f '%e %M' -o "$STAGE/.time_${step}" "$@"
+    rc=$?
+    set -e
+    t1=$(date +%s)
+    elapsed=$(( t1 - t0 ))
+    if [ -s "$STAGE/.time_${step}" ]; then
+        t_line=$(tail -n 1 "$STAGE/.time_${step}" 2>/dev/null || true)
+        if [[ "$t_line" =~ ^([0-9]+([.][0-9]+)?)[[:space:]]+([0-9]+)$ ]]; then
+            elapsed="${BASH_REMATCH[1]}"
+            rss="${BASH_REMATCH[3]}"
+        fi
+    fi
+    if [ -f "$outfile" ]; then
+        bytes=$(stat -c %s "$outfile")
+        rows=$(wc -l < "$outfile")
+    fi
+    [ "$rc" -ne 0 ] && note="STEP FAILED"
+    record "$step" "$elapsed" "$rss" "$rc" "$(basename "$outfile")" \
+           "$bytes" "$rows" "$note"
+    echo "[$(date -u +%H:%M:%S)] $step: exit=$rc wall=${elapsed}s rss=${rss}KB rows=$rows"
+    return "$rc"
+}
+
+atomic_put() {  # atomic_put <src> <dst>
+    local src="$1" dst="$2" dir
+    dir=$(dirname "$dst")
+    cp -f "$src" "$dir/.$(basename "$dst").part" || return 1
+    mv -f "$dir/.$(basename "$dst").part" "$dst"
+}
+
+publish() {
+    local rc=0 f
+    for f in "$STAGE/${TAG}.array_qc.tsv" "$STAGE/${TAG}.cnv_summary.tsv"; do
+        [ -s "$f" ] || continue
+        atomic_put "$f" "$SHARD_DIR/$(basename "$f")" || rc=1
+    done
+    [ -s "$TIMING" ] && { atomic_put "$TIMING" "$SHARD_DIR/${TAG}.timing.tsv" || rc=1; }
+    return "$rc"
+}
+
+write_done_marker() {  # write_done_marker <arrays> <complete> <assigned> <units>
+    local arr="$1" comp="$2" assigned="$3" units="$4" part="$SHARD_DIR/.${TAG}.done.part"
+    {
+        printf 'tag\tsample_id\thap\ttask_id\tn_arrays\tn_complete\tn_assigned\tn_units\ttask_exit\tjob_id\tcompleted_utc\n'
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$TAG" "$SAMPLE" "$HAP" "$TASK_ID" "$arr" "$comp" "$assigned" "$units" 0 \
+            "${PBS_JOBID:-local}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    } > "$part" && mv -f "$part" "$SHARD_DIR/${TAG}.done"
+    echo "[$(date -u +%H:%M:%S)] marker: results/qc/array_qc/${TAG}.done (arrays=$arr complete=$comp assigned=$assigned)"
+}
+
+write_failed_marker() {  # write_failed_marker <step> <exit_code>
+    local step="$1" code="$2" part="$SHARD_DIR/.${TAG}.failed.part" stamp
+    stamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    {
+        printf 'tag\tsample_id\thap\ttask_id\tfailed_step\texit_code\tjob_id\tfailed_utc\n'
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$TAG" "$SAMPLE" "$HAP" "$TASK_ID" "$step" "$code" \
+            "${PBS_JOBID:-local}" "$stamp"
+    } > "$part" && mv -f "$part" "$SHARD_DIR/${TAG}.failed"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$TAG" "$SAMPLE" "$HAP" "$TASK_ID" \
+        "$step" "$code" "${PBS_JOBID:-local}" "$stamp" >> "$FAILED_TSV"
+    echo "[$(date -u +%H:%M:%S)] FAILED marker: results/qc/array_qc/${TAG}.failed" \
+         "(step=$step exit=$code)" >&2
+}
+
+cleanup() {
+    local code=$?
+    echo "[$(date -u +%H:%M:%S)] cleanup (exit=$code state=$EXIT_STATE)"
+    case "$EXIT_STATE" in
+        ok)   publish || { echo "WARNING: publish incomplete" >&2; code=1; } ;;
+        fail) write_failed_marker "$FAILED_STEP" "$code" ;;
+        skip) : ;;
+    esac
+    if [ -n "${STAGE:-}" ] && [ -d "${STAGE:-}" ]; then
+        if command -v clean_scratch >/dev/null 2>&1; then
+            clean_scratch || rm -rf "$STAGE"
+        else
+            rm -rf "$STAGE"
+        fi
+    fi
+    exit "$code"
+}
+trap cleanup EXIT
+
+
+# ---------------------------------------------------------------------------
+# 2. Which task am I?  $PBS_ARRAY_INDEX -> row of results/qc/batch_tasks.tsv
+# ---------------------------------------------------------------------------
+TASK_ID="${PBS_ARRAY_INDEX:-${PBS_ARRAYID:-${TASK_ID:-}}}"
+if [ -z "$TASK_ID" ]; then
+    echo "ERROR: no array index (\$PBS_ARRAY_INDEX) and no TASK_ID given." >&2
+    echo "       submit with: qsub -J 1-462%20 scripts/03_map_and_qc.pbs" >&2
+    echo "       or locally : DRY_RUN=1 TASK_ID=7 bash scripts/03_map_and_qc.pbs" >&2
+    EXIT_STATE="skip"
+    exit 2
+fi
+
+[ -s "$TASKS" ] || { echo "ERROR: task table missing: $TASKS (run python3 -m src.build_batch_tasks)" >&2;
+                     EXIT_STATE="skip"; exit 2; }
+
+ROW=$(awk -F'\t' -v id="$TASK_ID" '
+    NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+    $col["task_id"] == id { print; found = 1; exit }
+    END { if (!found) exit 1 }
+' "$TASKS") || { echo "ERROR: task_id $TASK_ID not in $TASKS" >&2; EXIT_STATE="skip"; exit 2; }
+
+IFS=$'\t' read -r -a FIELDS <<< "$ROW"
+TASK_ID="${FIELDS[0]}"
+SAMPLE="${FIELDS[1]}"
+HAP="${FIELDS[2]}"
+TAG="${FIELDS[3]}"
+SUPERPOP="${FIELDS[6]}"
+
+DONE_MARK="$SHARD_DIR/${TAG}.done"
+if [ -s "$DONE_MARK" ] && [ "$FORCE" != "1" ]; then
+    echo "[$(date -u +%H:%M:%S)] $TAG already done -> skipping (FORCE=1 to redo)"
+    tail -n 1 "$DONE_MARK" | cut -f1-8
+    EXIT_STATE="skip"
+    exit 0
+fi
+
+N_TASKS=$(awk 'END{print NR - 1}' "$TASKS")
+rdna_banner "Stage 3 task $TASK_ID/$N_TASKS -- $TAG" \
+            "sample/hap  : $SAMPLE / $HAP" \
+            "superpop    : $SUPERPOP" \
+            "units table : $UNITS" \
+            "chm13       : $CHM13_SRC" \
+            "preset      : minimap2 -x $PRESET (ncpus=$NCPUS)"
+
+# Local dry run (no PBS, no heavy compute): resolve everything, then stop.
+if [ "${DRY_RUN:-0}" = "1" ] || [ -z "${PBS_JOBID:-}" ]; then
+    if [ -z "${PBS_JOBID:-}" ] && [ "${DRY_RUN:-0}" != "1" ]; then
+        echo "NOT running under PBS -> DRY_RUN mode (pass DRY_RUN=0 to force)"
+    fi
+    echo "DRY RUN: would QC+assign $TAG with"
+    echo "  awk -F'\\t' '{print \$1}' results/bed/${TAG}.{fwd,rev}.bed | sed 's/:.*//' | sort -u"
+    echo "  samtools faidx -r contigs.txt -o rdna.fa \$ASM"
+    echo "  ln -s \$CHM13 scratch/chm13.fa.gz && samtools faidx scratch/chm13.fa.gz"
+    echo "  samtools faidx scratch/chm13.fa.gz 'CHM13#0#chr{13,14,15,21,22}' > chm13_acro.fa"
+    echo "  minimap2 -x $PRESET -t $NCPUS chm13_acro.fa rdna.fa > ${TAG}.paf"
+    echo "  python3 -m src.qc_and_assign --tag $TAG --paf ${TAG}.paf --units $UNITS"
+    EXIT_STATE="skip"
+    exit 0
+fi
+
+
+# ---------------------------------------------------------------------------
+# 3. Toolchain (must pass BEFORE staging: the exit=127 trap)
+# ---------------------------------------------------------------------------
+if ! rdna_resolve_minimap2; then
+    echo "ERROR: minimap2 unavailable -> aborting" >&2
+    EXIT_STATE="fail"; exit 2
+fi
+echo "[$(date -u +%H:%M:%S)] samtools : $SAMTOOLS"
+echo "[$(date -u +%H:%M:%S)] minimap2 : $MINIMAP2"
+[ -s "$UNITS" ] || { echo "ERROR: $UNITS missing -- run 'python3 -m src.parse_bed' first" >&2;
+                     EXIT_STATE="fail"; exit 2; }
+[ -s "$CHM13_SRC" ] || { echo "ERROR: CHM13 assembly missing: $CHM13_SRC" >&2;
+                         EXIT_STATE="fail"; exit 2; }
+
+if [ -z "${SCRATCHDIR:-}" ]; then
+    echo "WARNING: SCRATCHDIR unset -> using $PROJECT/tmp/scratch" >&2
+    SCRATCHDIR="$PROJECT/tmp/scratch"
+fi
+STAGE="$SCRATCHDIR/rdna_qc_${TAG}_${TASK_ID}"
+mkdir -p "$STAGE"
+
+TIMING="$STAGE/timing.tsv"
+printf 'sample_id\thap\tstep\twall_s\tmax_rss_kb\texit_code\tout_file\tout_bytes\tout_rows\tnote\n' > "$TIMING"
+
+# The assembly path comes from the manifest (the task table carries it too, but
+# resolving it by tag keeps this script independent of the column order).
+FASTA=$(awk -F'\t' -v tag="$TAG" '
+    NR==1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+    ($col["sample_id"] "_" $col["hap"]) == tag { print $col["path"]; exit }
+' "$PROJECT/results/qc/manifest.tsv")
+[ -n "$FASTA" ] || { echo "ERROR: cannot resolve the FASTA of $TAG" >&2; EXIT_STATE="fail"; exit 2; }
+[ -s "$FASTA" ] || { echo "ERROR: input FASTA missing: $FASTA" >&2; EXIT_STATE="fail"; exit 2; }
+[ -s "${FASTA}.fai" ] || { echo "ERROR: .fai missing: ${FASTA}.fai" >&2; EXIT_STATE="fail"; exit 2; }
+
+
+# ---------------------------------------------------------------------------
+# 4. Which contigs carry rDNA?  (union of the two BED files, Rule 4 safe)
+# ---------------------------------------------------------------------------
+CONTIGS="$STAGE/contigs.txt"
+cat "$BEDDIR/${TAG}.fwd.bed" 2>/dev/null > "$STAGE/bed.fwd" || true
+cat "$BEDDIR/${TAG}.rev.bed" 2>/dev/null > "$STAGE/bed.rev" || true      # may be absent
+awk -F'\t' 'NF>=4 { n = $1; sub(/:.*/, "", n); print n }' \
+    "$STAGE/bed.fwd" "$STAGE/bed.rev" | sort -u > "$CONTIGS"
+rm -f "$STAGE/bed.fwd" "$STAGE/bed.rev"
+N_CONTIGS=$(wc -l < "$CONTIGS")
+echo "[$(date -u +%H:%M:%S)] rDNA-positive contigs: $N_CONTIGS"
+
+if [ "$N_CONTIGS" -eq 0 ]; then
+    echo "[$(date -u +%H:%M:%S)] $TAG has no rDNA contigs -> 0 arrays"
+    write_done_marker 0 0 0 0
+    EXIT_STATE="ok"; exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# 5. Extract ONLY the rDNA-positive contigs (bgzf random access)
+# ---------------------------------------------------------------------------
+RDNS_FA="$STAGE/${TAG}.rdna.fa"
+FAILED_STEP="extract_contigs"
+run_step "extract_contigs" "$RDNS_FA" \
+    bash -c "\"$SAMTOOLS\" faidx -r '$CONTIGS' -o '$RDNS_FA' '$FASTA' 2>/dev/null"
+[ -s "$RDNS_FA" ] || { echo "ERROR: contig extraction produced an empty FASTA" >&2;
+                       EXIT_STATE="fail"; exit 3; }
+echo "[$(date -u +%H:%M:%S)] extracted $(grep -c '^>' "$RDNS_FA") records," \
+     "$(stat -c %s "$RDNS_FA") bytes, $(du -sh "$STAGE" | cut -f1) on scratch"
+
+# ---------------------------------------------------------------------------
+# 6. Reference: the five acrocentric T2T-CHM13 chromosomes
+#    CHM13 is one 979 MB bgzf WITHOUT .fai/.gzi on the shared storage, so the
+#    index is built in scratch through a symlink (read-only data dir untouched,
+#    no 3.1 Gbp copy).  The index is reusable across tasks on the same node only
+#    through scratch, so it is deleted with the rest of $STAGE.
+# ---------------------------------------------------------------------------
+CHM13_LINK="$STAGE/chm13.fa.gz"
+ACRO_FA="$STAGE/chm13_acro.fa"
+FAILED_STEP="prepare_chm13"
+ln -sfn "$CHM13_SRC" "$CHM13_LINK"
+run_step "prepare_chm13_index" "$CHM13_LINK" "$SAMTOOLS" faidx "$CHM13_LINK"
+{
+    for CHROM in chr13 chr14 chr15 chr21 chr22; do
+        "$SAMTOOLS" faidx "$CHM13_LINK" "CHM13#0#${CHROM}" 2>/dev/null
+    done
+} > "$ACRO_FA"
+[ -s "$ACRO_FA" ] || { echo "ERROR: could not extract the CHM13 acrocentric set" >&2;
+                       EXIT_STATE="fail"; exit 3; }
+echo "[$(date -u +%H:%M:%S)] reference: $(grep -c '^>' "$ACRO_FA") chromosomes," \
+     "$(stat -c %s "$ACRO_FA") bytes"
+rm -f "$CHM13_LINK" "$CHM13_LINK.fai" "$CHM13_LINK.gzi" || true   # scratch budget
+
+# ---------------------------------------------------------------------------
+# 7. minimap2 -x asm5  (contig vs T2T-CHM13 acrocentrics)
+# ---------------------------------------------------------------------------
+PAF="$STAGE/${TAG}.paf"
+FAILED_STEP="minimap2_asm5"
+set +e
+run_step "minimap2_asm5" "$PAF" \
+    bash -c "'$MINIMAP2' -x $PRESET -t $NCPUS '$ACRO_FA' '$RDNS_FA' > '$PAF' 2>'$STAGE/mm2.log'"
+MM_RC=$?
+set -e
+[ "$MM_RC" -eq 0 ] || { echo "ERROR: minimap2 failed (exit=$MM_RC)" >&2; EXIT_STATE="fail"; exit "$MM_RC"; }
+echo "[$(date -u +%H:%M:%S)] $(wc -l < "$PAF") PAF records" \
+     "($(awk -F'\t' '{c[$6]++} END{for (k in c) printf "%s=%d ", k, c[k]}' "$PAF" 2>/dev/null || true))"
+
+# ---------------------------------------------------------------------------
+# 8. Classify: Complete vs Truncated, chr13/14/15/21/22 vs acrocentric_unassigned
+# ---------------------------------------------------------------------------
+FAILED_STEP="qc_and_assign"
+run_step "qc_and_assign" "$STAGE/${TAG}.array_qc.tsv" \
+    env PYTHONPATH="$PROJECT" "$PY" -m src.qc_and_assign \
+        --tag "$TAG" --paf "$PAF" --units "$UNITS" --shard-dir "$STAGE"
+
+QC="$STAGE/${TAG}.array_qc.tsv"
+[ -s "$QC" ] || { echo "ERROR: qc_and_assign produced no table" >&2; EXIT_STATE="fail"; exit 4; }
+
+N_ARRAYS=$(awk 'END{print NR - 1}' "$QC")
+# column names, not positions: the table may gain columns (see ARRAY_QC_COLUMNS)
+N_COMPLETE=$(awk -F'\t' 'NR==1{for(i=1;i<=NF;i++) c[$i]=i; next}
+    $(c["status"])=="Complete"{n++} END{print n+0}' "$QC")
+N_ASSIGNED=$(awk -F'\t' 'NR==1{for(i=1;i<=NF;i++) c[$i]=i; next}
+    $(c["chr"])!="acrocentric_unassigned"{n++} END{print n+0}' "$QC")
+N_UNITS=$(awk -F'\t' 'NR==1{for(i=1;i<=NF;i++) c[$i]=i; next}
+    {n += $(c["n_units"])} END{print n+0}' "$QC")
+
+echo "--------------------------------------------------------------"
+echo " $TAG assembly QC"
+echo "--------------------------------------------------------------"
+echo " rDNA contigs           : $N_CONTIGS"
+echo " tandem arrays          : $N_ARRAYS"
+echo " Complete / Truncated   : $N_COMPLETE / $(( N_ARRAYS - N_COMPLETE ))"
+echo " chromosome assigned    : $N_ASSIGNED"
+echo " units in those arrays  : $N_UNITS"
+awk -F'\t' 'NR==1{for(i=1;i<=NF;i++) c[$i]=i; next}
+    { k = $(c["status"]) "/" $(c["chr"]); n[k]++ }
+    END { for (k in n) printf " %-45s %d\n", k, n[k] }' "$QC"
+echo " scratch usage          : $(du -sh "$STAGE" 2>/dev/null | cut -f1)"
+echo "--------------------------------------------------------------"
+
+write_done_marker "$N_ARRAYS" "$N_COMPLETE" "$N_ASSIGNED" "$N_UNITS"
+EXIT_STATE="ok"
+echo "[$(date -u +%H:%M:%S)] $TAG finished OK"
+
+
+
