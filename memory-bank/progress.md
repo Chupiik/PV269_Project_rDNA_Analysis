@@ -219,3 +219,67 @@ block of **44.2–49.3 kb** (canonical 44,838 bp), e.g.
 2. **Me**: `python3 -m src.qc_and_assign --merge` → `results/tables/{array_qc,cnv_summary}.tsv`,
    then triage `Truncated` reasons and `acrocentric_unassigned` share per haplotype.
 3. Stage 4 statistics + figures A/B/C.
+
+---
+
+## 2026-12-05 — Session 5: Stage 3 merged, Stage 4 statistics + publication figures
+
+### ✅ Delivered
+| # | Item | Evidence |
+|---|---|---|
+| 1 | **Stage 3 `--merge` closed out: 0 failed tasks**, 428 stage-3 task dirs → 13,523 arrays / 19,254 CNV rows | `results/tables/{array_qc,cnv_summary}.tsv` |
+| 2 | **`src/stats_profile.py`** (Stage 4A) — RQ1 CNV/QC + RQ2 structural heterogeneity, all columns reused verbatim from Stage 3; writes two tidy tables + a readable report; `--self-test` (18 assertions) | `python3 -m src.stats_profile` → `stats_cnv.tsv` (110 rows), `stats_sv.tsv` (55 rows), `stage4_summary.txt` (121 lines) |
+| 3 | **`src/plot_figures.py`** (Stage 4B) — Figures A/B/C at 300 dpi (PNG) + vector PDF, pure matplotlib/numpy/scipy; `--self-test` (14 assertions), `--skip-dotplots`, `--only-dotplots` | `results/figures/fig{A,B,C}_*` (6 files) |
+| 4 | **Representative `andro -p ref` dotplots** — `samtools faidx` slice (132 / 201 / 491 kb, all ≤ 500 kb) → `andro -p ref` per slice, one published panel per array + provenance table | `results/figures/dotplots/{figD1_canonical,figD2_length_shift,figD3_inversion}.png`, `dotplots.tsv` |
+| 5 | Memory bank (this file + `activeContext.md`) updated; Stage 4 code committed | `git log` |
+
+### 📊 Stage 3 cohort totals
+| Quantity | Value |
+|---|---|
+| haplotypes / diploid individuals | 462 / 231 |
+| tandem arrays | 13,523 |
+| `Complete` / `Truncated` | **568 (4.2 %) / 12,955** |
+| assigned (chr13/14/15/21/22) / `acrocentric_unassigned` | 2,148 / **11,375** |
+| Complete rate by method | hifiasm 4.0 % (540/13,461) vs **verkko 45.2 %** (28/62) |
+| Complete rate by phasing | trio 3.5 % vs hic 5.2 % |
+
+### 📊 Stage 4 statistics (headlines)
+| Question | Answer |
+|---|---|
+| haploid / diploid copy number | mean **110.2 / 220.3**, median 109 / 215 (range 5–259 / 15–445) |
+| Complete-only (lower bound) | 7.6 per haplotype, 15.2 per individual |
+| CNV vs superpopulation | **no** signal: haploid KW p = 0.094, diploid p = 0.288, 0/10 pairs after BH |
+| array size vs chromosome | no difference (KW p = 0.98); chr22 only *recovers* arrays more often (p = 0.92 once conditioned) |
+| array completeness vs method / phasing | **p = 3.2e-56** / p = 2.0e-06 (chi-square) |
+| length-shifted units | **17,526 / 50,884 = 34.4 %** (13,245 contractions, 4,281 expansions) |
+| inversions | 66 units in **11 arrays, all fully inverted, 0 mixed** |
+| shift rate vs chromosome / superpopulation | p = 2.8e-04 / p = 3.6e-91 (AFR 28.9 % → SAS 40.3 %) |
+| boundary enrichment | 44.4 % vs 23.6 % shifted at first/last unit, Fisher OR 2.59, p < 1e-300 |
+
+### 🐞 Bug found and fixed (would have corrupted every RQ2 number)
+`array_id` in `array_qc.tsv` is numbered **per contig *and* strand**, so the join key
+`(tag, contig, array_id)` merged 3 contigs that carry both a `+` and a `-` array with
+`array_id == "0"`. Symptoms: 39,258 "units" instead of 50,895, 7 instead of 5 inverted
+`Complete` arrays, and 3 phantom "mixed-strand" arrays. Fixed by keying on
+`(tag, contig, strand, array_id)` (decision D18) and by re-running Stage 4A; the
+`stage4_summary.txt` numbers above are post-fix.
+
+### 🐞 Second trap: `andro` cannot dot-plot an inverted array from a forward slice
+A forward 491 kb slice of `NA19159_hap2` (11 units, all `-`) gave **0 rows** — exactly the
+Stage-1 discovery (decision D3). The plot code now slices `-` arrays with
+`samtools faidx -i` (reverse complement) and rewrites the record header, because `-i`
+appends `/rc` and `andro` turns that into a directory path
+(`FileNotFoundError: .../<name>/rc_0-45051.png`). Result: 11 clean panels, one published.
+
+### ⚠️ Deviations
+1. Figures are **matplotlib-only** (no seaborn, no pandas) — matplotlib 3.11 + pandas 3.0 is
+   an untested pairing in this environment and no other `src/` module uses pandas (D19).
+2. `p = 0` in chi-square output is rendered as `p < 1e-300`, and `epsilon^2` can be slightly
+   negative (bias-corrected estimator) — both are cosmetic, not errors.
+3. The "boundary enrichment" result is reported **with** a caveat: the first/last unit lengths
+   come from different estimators (`next_start` vs `end-start`) than interior units.
+
+### ⏭ Next
+1. Slide 6 (Figure A/B/C + one dotplot inset) from `stats*` + `results/figures/`.
+2. Optional: relax the `Complete` definition (D12) and re-merge Stage 3 for a sharper CNV;
+   or map `acrocentric_unassigned` arrays to CHM13 p-arm haplotypes.

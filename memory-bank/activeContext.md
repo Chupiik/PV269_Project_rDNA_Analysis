@@ -1,23 +1,71 @@
 # Active Context — Where we are RIGHT NOW
 
-> Last updated: **2026-12-04** (Stage 2 finished 462/462 with 0 failures; Stage 3 code written and locally tested — the PBS array is *not* submitted yet)
+> Last updated: **2026-12-05** (Stage 3 `--merge` done — 0 failed tasks; **Stage 4 statistics + figures complete**: `stats_cnv.tsv`, `stats_sv.tsv`, `stage4_summary.txt`, Figures A/B/C (PNG+PDF) and the `andro -p ref` dotplots are on disk. Nothing is waiting for a cluster job.)
 
 ## 1. Current state (one paragraph)
-**Stage 2 is complete and clean.** All **462/462** tasks finished, **0 failures**, producing
-**50,829 forward (`+`) + 66 reverse (`-`) = 50,895 RDNA units**. `python3 -m src.parse_bed`
-lifted them into `results/tables/units_master.tsv` in 5.1 s: **462 haplotypes, 13,523 tandem
-arrays on 13,340 rDNA contigs, 50,884 reliable unit lengths (11 edge-unreliable), 33,358
-canonical (|Δ|≤1 kb, 65.6 %) and 17,526 length-shifted units, 2,189.8 Mb of repeat**. The 66
-`-` units were validated end-to-end on live data (9/9 PASS, `results/qc/reverse_roundtrip.tsv`:
-window→contig lift, `samtools faidx` slice, `minimap2 -x asm20` vs `KY962518-ROT` → strand `-`,
-44.2–49.3 kb blocks, MAPQ 60). **Stage 3 is built**: `src/qc_and_assign.py` (Complete vs
-Truncated + chr13/14/15/21/22 vs `acrocentric_unassigned`, per-array/hap/diploid CNV) and
-`scripts/03_map_and_qc.pbs` (`-J 1-462%20`, 4 cpus, 24 GB, 10 GB scratch, 2 h) exist and pass
-`scripts/diagnostics/test_stage3_qc.sh` (all checks). Reference landmarks are derived and
-frozen in `src/config.py` (`CHM13_RDNA_ARRAYS`, `DJ_FLANK_LEN=380 kb`, `PJ_FLANK_LEN=207 kb`;
-table `results/qc/chm13_rdna_arrays.tsv`). **Nothing was submitted — the human runs `qsub` (see §5).**
+**All four stages are finished.** Stage 2 produced **50,895 RDNA units** (50,829 `+` / 66 `-`) for
+462 haplotypes; Stage 3 (`src/qc_and_assign.py`, PBS array `-J 1-462%20`) merged with **0 failed
+tasks** into `results/tables/array_qc.tsv` (**13,523 tandem arrays: 568 `Complete` / 12,955
+`Truncated`**, 2,148 assigned to chr13/14/15/21/22 and 11,375 `acrocentric_unassigned`) and
+`results/tables/cnv_summary.tsv` (19,254 rows). **Stage 4A** (`src/stats_profile.py`) reuses those
+columns verbatim and writes `stats_cnv.tsv` (110 rows), `stats_sv.tsv` (55 rows) and a readable
+`stage4_summary.txt`; **Stage 4B** (`src/plot_figures.py`) draws Figures A/B/C (300 dpi PNG + vector
+PDF) plus three `andro -p ref` dotplots. Headline numbers: **110.2 mean haploid / 220.3 mean diploid
+copies** (median 109 / 215, range 5–259 / 15–445), **7.6 haploid Complete-only** (lower bound),
+**34.4 % of reliable units are length-shifted** (13,245 contractions < 43,838 bp, 4,281 expansions
+> 45,838 bp), **66 units in 11 arrays sit on the `-` strand and every one of those arrays is fully
+inverted**. Superpopulation copy number is **not** significantly different (haploid KW p = 0.094,
+diploid p = 0.288); array completeness **is** (hifiasm 4.0 % vs verkko 45.2 %, p = 3.2e-56).
 
-### Stage 2 measured totals (authoritative)
+### Stage 3 cohort totals (`results/tables/array_qc.tsv`, `cnv_summary.tsv`)
+| Quantity | Value |
+|---|---|
+| haplotypes / diploid individuals | 462 / 231 |
+| tandem arrays | **13,523** |
+| `Complete` / `Truncated` | **568 (4.2 %) / 12,955** |
+| assigned to chr13/14/15/21/22 | **2,148** (chr13 413, chr14 440, chr15 437, chr21 391, chr22 467) |
+| `acrocentric_unassigned` | **11,375** (84.1 %; 36 of them `Complete`) |
+| Complete rate, assigned / unassigned | 20.1–34.7 % (chr22 best) / 0.3 % |
+| Complete rate by `assembly_method` | hifiasm 540/13,461 (4.0 %), **verkko 28/62 (45.2 %)** |
+| Complete rate by `phasing` | trio 275/7,861 (3.5 %), hic 293/5,662 (5.2 %) |
+| `cnv_summary.tsv` rows | 19,254 |
+
+### Stage 4A headline statistics (`stats_cnv.tsv`, `stats_sv.tsv`)
+| Test | Result |
+|---|---|
+| haploid total CNV, mean / median (n=462) | 110.2 / 109 (q1–q3 87–133, range 5–259) |
+| diploid total CNV, mean / median (n=231) | 220.3 / 215 (q1–q3 181.5–258, range 15–445) |
+| Complete-only CNV, haploid → diploid | 7.6 → 15.2 (median 5 → 12) |
+| CNV vs superpopulation (haploid / diploid) | KW p = 0.094 / 0.288, **0/10** pairs BH-significant |
+| Complete-array CNV vs chromosome (per array) | KW p = 0.977 (no chromosome is intrinsically bigger) |
+| Complete CNV per haplotype-chromosome, zeros included | KW p = 3.3e-07, 4/10 pairs significant; **every** assigned chromosome < chr22 (Cliff δ ≈ −0.15) |
+| Complete CNV per haplotype-chromosome, ≥1 Complete array | KW p = **0.92** → chr22 is not a bigger array set, it is **recovered more often** (34.7 % vs 20.1–24.5 %) |
+| `Complete` vs `Truncated` by chromosome (assigned) | chi2 = 34.2, p = 6.8e-07, V = 0.13 |
+| `Complete` vs `Truncated` by `assembly_method` | chi2 = 249.6, **p = 3.2e-56**, V = 0.14 (Fisher OR 0.05) |
+| `Complete` vs `Truncated` by `phasing` | chi2 = 22.6, p = 2.0e-06, V = 0.04 |
+| length-shifted units (reliable) | **17,526 / 50,884 = 34.4 %** (2 of the 17,528 flagged units have unreliable lengths) |
+| contractions / expansions | 13,245 (< 43,838 bp, median 39,870) / 4,281 (> 45,838 bp, median 46,860) |
+| canonical units | 33,358 (median 44,850 bp) |
+| inversions | **66 units, 11 arrays, 0 mixed-strand arrays** (all 11 fully inverted) |
+| shift rate by chromosome (assigned) | 24.3–29.1 % (chr14 lowest, chr13 highest); chi2 p = 2.8e-04 |
+| shift rate by superpopulation | AFR 28.9 % → SAS 40.3 %; chi2 p = 3.6e-91 (V = 0.09) |
+| shift rate by `phasing` | chi2 p = 6.4e-31 (trio lower than hic) |
+| inverted arrays vs QC status | 5/568 Complete vs 6/12,955 Truncated, Fisher **OR 19.2**, p = 4.8e-05 |
+| length shifts at array boundary (`unit_index` 0 / last) | 8,806/19,825 (44.4 %) vs 6,474/27,455 (23.6 %) interior, OR 2.59, p < 1e-300 |
+| mean \|Δ\| from canonical, boundary vs interior | MWU p < 1e-300, Cliff δ = 0.27 |
+
+### Stage 4B deliverables (`results/figures/`)
+| File | Content |
+|---|---|
+| `figA_assembly_qc.{png,pdf}` | (a) stacked Complete/Truncated proportions per chromosome + unassigned (counts + % on bars); (b) Complete recovery by `assembly_method` and `phasing` with Wilson 95 % CI |
+| `figB_cnv_distributions.{png,pdf}` | violins + inner boxplots: haploid CNV by superpopulation, diploid CNV by superpopulation, Complete-array CNV by chromosome (`n=` in tick labels, KW p in titles) |
+| `figC_intra_array_waterfall.{png,pdf}` | (a) 568-row unit-class waterfall (Canonical / Length shift / Inversion / Unreliable) sorted shortest → longest + span strip; (b) unit-length distribution around 44,838 bp (log-y counts per 250 bp bin + KDE) |
+| `dotplots/figD1_canonical.png` | `HG02559_hap1` chr13 `CM088240.1:2907171-3039208` (132 kb, 3 canonical `+` units) |
+| `dotplots/figD2_length_shift.png` | `HG02392_hap2` chr14 `CM099895.1:2861592-3062490` (201 kb, 5/5 length-shifted) |
+| `dotplots/figD3_inversion.png` | `NA19159_hap2` chr14 `JBJXQM010000048.1:4901830-5392522` (491 kb, 11/11 inverted, sliced as **reverse complement**) |
+| `dotplots/dotplots.tsv` | provenance for the three dotplots (region, orientation, shown unit, panel count) |
+
+### Stage 2 measured totals (authoritative, unchanged)
 | Quantity | Value |
 |---|---|
 | tasks finished / failed | **462 / 0** |
@@ -53,6 +101,13 @@ arrays the classification is meant to expose, not a bug.
 | D13 | Chromosome is assigned **only** from a MAPQ ≥ 20, ≥ 100 kb alignment lying centromeric of the PJ (`tstart ≥ pj_end`) | the five p-arms/centromeres are near-identical; only q-arm sequence is chromosome-unique |
 | D14 | `acrocentric_unassigned` is a *legal* label, kept in all totals | a Complete array that ends inside the shared centromere is real data, not an error |
 | D15 | minimap2 runs **without `--cs`** (the PAF parser reads only columns 1–12) | `--cs=short` cost +1.2 GB peak RSS (15.2 vs 14.0 GB) for tags nothing reads |
+| D16 | Stage 4 **reads** `Complete`/`Truncated`, `chr`, `length_shifted` and every CNV scope from the Stage 3 tables and never re-derives them | one definition in the codebase; a caption and `stats_cnv.tsv` cannot disagree |
+| D17 | Diploid CNV is rebuilt as the **sum of a sample's two `haplotype` rows** (`derived_from=haplotype` in `notes`) | Stage 3 writes `diploid`/`diploid_chr` **per haplotype task** (a PBS task sees one haplotype), so `sum(n_units)` over those rows = 50,895 = the haploid total |
+| D18 | The array⇄unit join key is **`(tag, contig, strand, array_id)`** | `array_id` restarts at `0` per strand: 3 contigs carry both a `+` and a `-` array with `array_id == "0"`, which silently merged them (39,258 vs 50,895 units, 7 vs 5 inverted Complete arrays) |
+| D19 | Figures are **pure matplotlib + numpy + scipy** (no seaborn/pandas) | matplotlib 3.11 + pandas 3.0 is an untested pairing here and the rest of `src/` uses `csv`, not pandas; violins + inner boxes are ~40 lines |
+| D20 | p-values on figures are **looked up in `stats_cnv.tsv` / `stats_sv.tsv`**, never recomputed in the plot code | the figure and the table can never disagree; the plot script warns if the stats tables are missing |
+| D21 | `-` strand arrays are dot-plotted from a **reverse-complement slice** (`samtools faidx -i`) with the record header rewritten | `andro` reports rDNA only in the forward orientation (D3), so a forward slice of an inverted array yields **zero** panels |
+| D22 | Only **one published panel per exemplar array** (the unit with the largest \|Δ\|; all panels stay in `tmp/dotplots/panels/`) | Slide 6 needs 3 dotplots, not 19; `dotplots.tsv` records which unit each PNG shows |
 
 ## 3. Open questions / risks
 | # | Item | Impact | Mitigation |
@@ -66,18 +121,22 @@ arrays the classification is meant to expose, not a bug.
 | R7 | `minimap2 -x asm5` of 389 MB of rDNA contigs vs 411 Mb of acrocentric reference peaks at **14.0 GB** RSS (4 threads) — `mem=16gb` would be too tight | OOM kills mid-array | measured: `-t 4` 148 s / 14.0 GB, `-t 2` 288 s / 10.3 GB, `--cs=short` 223 s / 15.2 GB ⇒ request **24 GB**, drop `--cs` |
 | R8 | Only ~5 % of arrays are `Complete` in the first spike | could look like a broken classifier | verified: the 31 "empty" rows sit on 60–440 kb rDNA-only contigs; CHM13 landmark rows (chr14, 5 Mb q-arm) classify `Complete/chr14` in the fixture test |
 | R9 | A complete array that stops in the shared centromere cannot be named | CNV per chromosome undercounts | reported as `acrocentric_unassigned` in every scope, so `diploid` totals stay correct |
+| R10 | Only 568/13,523 arrays (4.2 %) are `Complete`, and **verkko is only n = 62** | Complete-only CNV (7.6 per haploid) is a **lower bound**, and the 45 % verkko rate has a wide Wilson CI (33–58 %) | every Complete-only row is labelled `Complete arrays only` in `notes`; the summary states the lower-bound caveat explicitly |
+| R11 | QC tests treat **one array as one observation** (568 arrays in 462 haplotypes) | p-values describe assembly/array structure, not population genetics | superpopulation tests use whole-haplotype / whole-individual values (the independent units); the caveat is printed in `stage4_summary.txt` |
+| R12 | Boundary "enrichment" of length shifts | edge lengths come from different estimators (`next_start` for the first unit, `end-start` for the last) | reported (OR 2.59) **with** the methodological caveat in `stats_sv.tsv` notes and in the summary |
+| R13 | Inversions are extremely sparse (66 units / 11 arrays) | chi-square cells fall below 5 expected counts | Fisher exact used for the 2×2 (OR 19.2), per-chromosome result flagged `expect_small_cells` |
 
 ## 4. Immediate next steps (ordered)
-1. **[user]** `qsub scripts/03_map_and_qc.pbs` (uses `#PBS -J 1-462%20`, 4 cpus, 24 GB, 10 GB
-   scratch, 2 h) — the agent never submits. Prerequisite, already satisfied:
-   `results/tables/units_master.tsv` exists.
-2. **[user]** monitor `qstat -u $USER -J`, `ls results/qc/array_qc/*.done | wc -l`,
-   `ls results/qc/array_qc/*.failed 2>/dev/null`.
-3. **[me]** after the array: `python3 -m src.qc_and_assign --merge` →
-   `results/tables/{array_qc,cnv_summary}.tsv`, then read the cohort summary and triage
-   `Truncated` reasons per haplotype.
-4. **[me]** Stage 4: CNV/heterogeneity statistics (per superpopulation, per chromosome,
-   `Complete`-only vs all) + figures A/B/C.
+1. **[me]** Turn `results/tables/stage4_summary.txt` + Figures A/B/C into Slide 6 of the
+   presentation (Figure A = left, Figure B = middle, Figure C = right, one dotplot as inset).
+2. **[optional]** `python3 -m src.stats_profile --self-test` and
+   `python3 -m src.plot_figures --self-test` are the regression gates for any later edit
+   (18/18 and 14/14 checks currently).
+3. **[optional]** If a sharper CNV estimate is wanted: relax `Complete` to "array flanked on the
+   q-arm side only" and re-run Stage 3 (`--merge`) — but that changes D12, so decide explicitly.
+4. **[optional]** Resolve the 11,375 `acrocentric_unassigned` arrays by mapping arrays (not
+   contigs) to CHM13 p-arm haplotypes; would turn CNV-per-chromosome into a real estimate.
+5. **No cluster job is needed** for anything currently planned.
 
 ## 5. Scratchpad — exact commands to copy/paste
 ```bash
@@ -100,14 +159,22 @@ python3 -m src.parse_bed --tags HG005_hap1 # one haplotype
 bash scripts/diagnostics/validate_reverse_roundtrip.py   # the 66 '-' units -> results/qc/reverse_roundtrip.tsv
 python3 scripts/diagnostics/define_chm13_arrays.py       # re-derive CHM13 array landmarks
 
-# --- Stage 3 (the human submits) ------------------------------------------
-qsub scripts/03_map_and_qc.pbs             # -J 1-462%20, 4 cpus, 24 GB, 2 h
-qstat -u $USER -J
+# --- Stage 3 (already merged: 0 failed tasks) ------------------------------
 python3 -m src.qc_and_assign --merge       # -> results/tables/{array_qc,cnv_summary}.tsv
 python3 -m src.qc_and_assign --summary results/tables/array_qc.tsv
 python3 -m src.qc_and_assign --tag HG00097_hap1 --paf <tag>.paf --dry-run   # single haplotype
 # resubmit everything (safe: finished tasks exit 0 immediately)
 qsub scripts/03_map_and_qc.pbs
+
+# --- Stage 4 (all local, no cluster) ---------------------------------------
+python3 -m src.stats_profile --self-test   # 18/18 logic checks
+python3 -m src.stats_profile               # -> stats_cnv.tsv, stats_sv.tsv, stage4_summary.txt
+python3 -m src.plot_figures --self-test    # 14/14 logic checks
+python3 -m src.plot_figures                # -> figures A/B/C (png+pdf) + dotplots (~3 min)
+python3 -m src.plot_figures --skip-dotplots # figures only (~20 s)
+python3 -m src.plot_figures --only-dotplots # dotplots only
+less results/tables/stage4_summary.txt     # the readable report
+ls results/figures results/figures/dotplots
 
 # --- diagnostics ------------------------------------------------------------
 bash scripts/diagnostics/probe_env.sh
