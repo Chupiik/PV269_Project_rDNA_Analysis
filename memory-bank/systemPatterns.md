@@ -1,6 +1,6 @@
 # System Patterns — Architecture & Conventions
 
-> Last updated: 2026-12-03 (Stage 1 pilot done, Stage 2 array ready)
+> Last updated: 2026-12-12 (Stage 4 revised + Snakemake workflow; see docs/snakemake.md)
 
 ## 1. Directory layout (workspace = `/storage/brno2/home/patrik-chupac/PV269/Project`)
 
@@ -8,6 +8,10 @@
 Project/
 ├── .clineignore            # keeps sequences/alignments/results out of LLM context
 ├── .envs/andro/            # Project-local venv holding `andro==0.3` (NOT on cluster PATH)
+├── Snakefile               # 4-stage Snakemake DAG (462 tags from batch_tasks.tsv)
+├── config/snakemake.yaml   # absolute paths, Snakemake binary/module, per-rule resources
+├── profiles/metacentrum/   # PBS Pro submission profile (qsub template)
+├── docs/snakemake.md       # DAG, bootstrap, dry-run / --dag verification
 ├── memory-bank/            # projectbrief · systemPatterns · techContext · activeContext · progress
 ├── scripts/                # .pbs job scripts (the user submits them)
 │   ├── 01_pilot_andro.pbs  # Stage 1 pilot: ONE haplotype, forward + RC, per-step timing
@@ -48,11 +52,25 @@ STAGE 3  QC & chromosome mapping
         │   • classify array: Complete (DJ + rDNA + PJ) vs Truncated (contig edge)
         │   • assign chr13/14/15/21/22 via unique q-arm anchor; else `acrocentric_unassigned`
         ▼
-STAGE 4  profiling & visualization
-            • CNV per chr / hap / diploid; unit-length deltas vs 44,838 bp; ±/ strand flips
-            • Kruskal–Wallis, Mann–Whitney U + BH-FDR, Fisher's exact
+STAGE 4  profiling & visualization (localrules)
+            • CNV per chr / hap / diploid; hifiasm-stratified superpopulation tests
+            • 45S/IGS variance decomposition; homologue correlation + pat/mat symmetry
+            • SV shift rates per individual / per haplotype (no unit pseudoreplication)
+            • three array-position groups (first/interior next_start; last end-start)
+            • Kruskal–Wallis, Mann–Whitney U + BH-FDR, Fisher, Levene, Wilcoxon, Spearman
             • Figures A (QC stacked bars), B (CNV violins), C (waterfalls + dotplots)
 ```
+
+### 2.1 Snakemake wrapper (reproducibility)
+
+`Snakefile` + `config/snakemake.yaml` + `profiles/metacentrum/config.yaml` wrap the four
+stages. The 462 tags are read at parse time from `results/qc/batch_tasks.tsv` (clean
+checkout: `snakemake --until build_batch_tasks` first, then re-run). Heavy rules target the
+**existing** `results/bed/{tag}.done` / `results/qc/array_qc/{tag}.done` markers and wrap
+their completion inputs in `ancient()`, so a normal dry run schedules **0 jobs**; the full
+DAG is validated with `snakemake --forceall --dag` (462 `annotate_rdna` + 462
+`map_and_qc`). Only `annotate_rdna` and `map_and_qc` are cluster rules; everything else is a
+`localrule`. See `docs/snakemake.md`.
 
 ## 3. Design patterns & conventions
 
@@ -245,11 +263,17 @@ Aggregate everything with `awk -F'\t' 'FNR==1{next} {print}' results/bed/*.done`
 ### 3.7 Reproducibility
 - Every result table gets a `run_id` / timestamp and the exact command line in a sidecar `.cmd` file.
 - Seeds fixed for any resampling; versions recorded in `results/qc/tool_versions.txt`.
+- **One-command workflow:** `snakemake --profile profiles/metacentrum` (human) rebuilds any
+  missing stage; `snakemake -n --profile profiles/metacentrum` is the no-side-effect gate and
+  must report 0 jobs on the completed cohort. `--forceall --dag` validates the full 462+462
+  DAG and is always a dry run.
 - Every screening rule has an executable regression test:
   `python3 -m src.screen_contigs --self-test`, `python3 -m src.coords`,
   `bash scripts/diagnostics/test_screen_merge.sh` (mock PAF, old vs new),
   `bash scripts/diagnostics/test_screen_real_contig.sh` (real contig before/after),
   `bash scripts/diagnostics/test_stage2_array.sh` (full array script, synthetic, no cluster).
+- Stage 4 regression gates: `python3 -m src.stats_profile --self-test` (36/36) and
+  `python3 -m src.plot_figures --self-test` (18/18, including all 12 figure stat keys).
 
 ## 4. Anti-patterns (do not do)
 - ❌ Reading `.fa/.bam/.paf` into context or into `git`.

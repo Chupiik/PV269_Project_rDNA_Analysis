@@ -283,3 +283,44 @@ appends `/rc` and `andro` turns that into a directory path
 1. Slide 6 (Figure A/B/C + one dotplot inset) from `stats*` + `results/figures/`.
 2. Optional: relax the `Complete` definition (D12) and re-merge Stage 3 for a sharper CNV;
    or map `acrocentric_unassigned` arrays to CHM13 p-arm haplotypes.
+---
+
+## 2026-12-12 — Session 6: Stage 4 statistical revision + Snakemake workflow
+
+### ✅ Delivered
+| # | Item | Evidence |
+|---|---|---|
+| 1 | **Array-position artifact fixed** in `src/stats_profile.py`: three groups (`first_unit`, `interior_unit`, `last_unit`), Fisher + MWU only for the comparable `next_start` pair | `stats_sv.tsv` (`shift_at_array_position`, `shift_first_vs_interior_unit`, `deviation_first_vs_interior_unit`); first 23.6 % vs interior 23.6 %, OR 1.002, p = 0.945; last 65.2 % flagged as `end_minus_start` |
+| 2 | **hifiasm-only CNV stratification** (N = 452 haplotypes / 226 individuals) + hifiasm-only trio/hic Complete recovery | `cnv_superpopulation_hifiasm_only` (haploid KW p = 0.0014, diploid p = 0.028), `qc_status_by_phasing_hifiasm_only` (Fisher p = 5.2e-06) |
+| 3 | **Pseudoreplication-free SV tests**: per-individual (N = 231) and per-haplotype (N = 462) shift rates + Complete-arrays-only variants; unit-level superpopulation chi-square removed | `shift_rate_superpopulation_per_*` (KW p = 1.4e-09 / 3.4e-14; Complete-only 2.7e-04 / 2.1e-05) |
+| 4 | **Four new brief analyses**: 45S/IGS decomposition (Levene/MWU), homologue Spearman + pat/mat Wilcoxon, all-assigned-array sensitivity (N = 2,148), biological sex | `core_igs_variance` (variance ratio 672.6×), `homolog_cnv_correlation` (ρ = 0.567), `homolog_cnv_wilcoxon`, `cnv_chromosome_all_assigned_sensitivity` (p = 0.536), `cnv_by_sex` (p = 0.475) |
+| 5 | **Figures synchronised**: all 12 figure lookup keys audited; hifiasm-only / sensitivity / first-vs-interior annotations added; zero missing-key warnings | `python3 -m src.plot_figures --skip-dotplots` → "all 12 figure lookup keys present"; Figures A/B/C regenerated |
+| 6 | Self-tests expanded: stats 36/36, figures 18/18 | `python3 -m src.stats_profile --self-test`, `python3 -m src.plot_figures --self-test` |
+| 7 | **Snakemake workflow**: `Snakefile`, `config/snakemake.yaml`, `profiles/metacentrum/config.yaml`, `docs/snakemake.md`, README section | `snakemake -n --profile profiles/metacentrum` → **0 jobs**; `--forceall --dag` shows 462 `annotate_rdna` + 462 `map_and_qc` + parse/merge/stats/plot nodes |
+| 8 | Snakemake availability recorded | `verkko_env/bin/snakemake` 7.32.4; module `snakemake/6.15.1-gcc-10.2.1-y2jhxcw` |
+
+### 📊 Revised Stage 4 headline numbers
+| Question | Answer |
+|---|---|
+| first vs interior unit shift (same `next_start`) | OR 1.002, p = 0.945 — **no boundary effect**; last-unit 65.2 % is the `end_minus_start` estimator |
+| hifiasm-only CNV by superpopulation | haploid p = 0.0014 (4/10 BH pairs), diploid p = 0.028 (AMR vs EUR q = 0.021) |
+| per-individual / per-haplotype shift rate | KW p = 1.4e-09 / 3.4e-14; Complete-only 2.7e-04 / 2.1e-05 |
+| 45S vs IGS | median 13,354 vs 31,397 bp; SD 280.5 vs 7,274.7; Levene p < 1e-300; IGS/45S variance ratio 672.6 |
+| homologue CNV | Spearman ρ = 0.567 (N = 231), hifiasm-only ρ = 0.538 (N = 226); trio pat/mat p = 0.163, hic hap1/hap2 p = 1.7e-04 |
+| biological sex | female 224.6 vs male 216.0 mean diploid CNV, MWU p = 0.475 |
+| all-assigned-array sensitivity | KW p = 0.536 (N = 2,148) — chromosome conclusion holds without the Complete filter |
+
+### 🐞 Bugs / design corrections
+1. **Boundary artifact** (was OR 2.59, p < 1e-300): pooling first + last units mixed `next_start`
+   with `end_minus_start`. Replaced with three position groups and a same-estimator test.
+2. **Unit-level pseudoreplication**: the superpopulation shift chi-square treated 50,884 units as
+   independent. It is now descriptive-only; inference uses 231 individual / 462 haplotype rates.
+3. **Checkpoint fragility**: Snakemake 6.15/7.32 did not re-evaluate checkpoint-dependent input
+   functions on this cluster (verified with minimal workflows). The Snakefile reads the 462 tags
+   at parse time and documents a `--until build_batch_tasks` bootstrap instead.
+
+### ⏭ Next
+1. Slide 6 from the revised `stage4_summary.txt` + Figures A/B/C (mention the hifiasm-stratified
+   CNV result and the corrected boundary analysis).
+2. Optional: run `snakemake --profile profiles/metacentrum` (human) only if a marker is deleted.
+3. Optional: resolve `acrocentric_unassigned` arrays or relax the `Complete` definition (D12).

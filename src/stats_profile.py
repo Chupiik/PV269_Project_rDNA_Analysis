@@ -26,10 +26,17 @@ Research questions
 RQ1  copy-number variation & assembly QC
     * haploid total CNV (all 462 haplotypes) and diploid total CNV
       (231 two-haplotype individuals);
-    * ``Complete``-array copy number per acrocentric chromosome;
+    * ``Complete``-array copy number per acrocentric chromosome, plus a
+      sensitivity analysis over all 2,148 chromosome-assigned arrays
+      (``Complete`` + ``Truncated``);
     * Kruskal-Wallis across HPRC superpopulations (AFR/AMR/EAS/EUR/SAS,
       ``unassigned`` excluded) and across chr13/14/15/21/22 (``Complete`` only),
       each followed by pairwise Mann-Whitney U with Benjamini-Hochberg FDR;
+    * the same superpopulation tests **stratified to hifiasm** (452
+      haplotypes / 226 individuals), because verkko collapses arrays and is
+      8/10 EUR; hifiasm-only trio/hic ``Complete`` recovery (Fisher);
+    * within-individual homologue correlation (Spearman) and ``pat`` vs ``mat``
+      symmetry (Wilcoxon signed-rank), plus diploid CNV by biological sex;
     * ``Complete`` vs ``Truncated`` rates by chromosome, ``assembly_method``
       (hifiasm/verkko) and ``phasing`` (trio/hic) via chi-square / Fisher.
 
@@ -38,8 +45,15 @@ RQ2  intra-array structural heterogeneity
       ``length_shifted``), split into contractions (< 43,838 bp) vs expansions
       (> 45,838 bp);
     * strand inversions (``strand == '-'``) and arrays with mixed strands;
-    * chromosome/superpopulation tests on both classes;
-    * array-boundary enrichment (``unit_index == 0`` or last unit) vs interior.
+    * chromosome/superpopulation tests on both classes; superpopulation
+      inference uses **per-individual / per-haplotype shift rates** (unit-level
+      counts stay descriptive to avoid pseudoreplication);
+    * three array-position groups (``first_unit``, ``interior_unit``,
+      ``last_unit``) -- first and interior share ``next_start`` and are tested
+      against each other, while ``last_unit`` uses ``end - start`` and is never
+      pooled into a "boundary" group;
+    * ``45S`` core vs ``IGS`` (``unit_len - anchor_len``) variance
+      decomposition (Levene / Mann-Whitney).
 
 Outputs
 -------
@@ -382,6 +396,255 @@ def contingency(
     return result
 
 
+def descriptive_rates(
+    table: StatTable,
+    *,
+    rq: str,
+    analysis: str,
+    trait: str,
+    group_by: str,
+    counts: dict[str, dict[str, int]],
+    labels: tuple[str, str],
+    event: str,
+    order: tuple[str, ...],
+    notes: str = "",
+) -> None:
+    """Write per-group event rates as ``descriptive`` rows only.
+
+    Used for the unit-level superpopulation table: units inside one haplotype
+    are not independent, so a unit-level chi-square would be pseudoreplicated.
+    Inference is done on per-individual / per-haplotype rates instead.
+    """
+    for label in order:
+        bucket = counts.get(label, {})
+        k = int(bucket.get(event, 0))
+        n = int(sum(bucket.get(lab, 0) for lab in labels))
+        if n == 0:
+            continue
+        lo, hi = wilson_ci(k, n)
+        table.add(
+            rq=rq, analysis=analysis, trait=trait, group_by=group_by,
+            group_a=label, n_a=n, mean_a=k / n, test="descriptive",
+            notes=f"{event}={k}/{n};rate={_fmt(100 * k / n, 3)}%;"
+                  f"wilson95={_fmt(100 * lo, 3)}-{_fmt(100 * hi, 3)}%;"
+                  f"descriptive_only;pseudoreplicated_units;{notes}",
+        )
+
+
+def fisher_pair(
+    table: StatTable,
+    *,
+    rq: str,
+    analysis: str,
+    trait: str,
+    group_by: str,
+    counts: dict[str, dict[str, int]],
+    labels: tuple[str, str],
+    event: str,
+    order: tuple[str, str],
+    notes: str = "",
+) -> dict[str, object]:
+    """Two-sided Fisher exact test for a 2x2 group x label table."""
+    a, b = order
+    matrix = np.array([[counts[g].get(lab, 0) for lab in labels]
+                       for g in (a, b)], dtype=int)
+    n_a, n_b = int(matrix[0].sum()), int(matrix[1].sum())
+    if matrix.sum() == 0 or n_a == 0 or n_b == 0:
+        table.add(rq=rq, analysis=analysis, trait=trait, group_by=group_by,
+                  group_a=a, group_b=b, n_a=n_a, n_b=n_b,
+                  test="fisher_exact", notes="skipped: empty group;" + notes)
+        return {"p": math.nan, "odds_ratio": math.nan}
+    odds_ratio, p_value = stats.fisher_exact(matrix)
+    table.add(
+        rq=rq, analysis=analysis, trait=trait, group_by=group_by,
+        group_a=a, group_b=b, n_a=n_a, n_b=n_b,
+        mean_a=matrix[0, 0] / n_a, mean_b=matrix[1, 0] / n_b,
+        test="fisher_exact", p_value=p_value, effect=odds_ratio,
+        notes="two_sided_odds_ratio;" + notes,
+    )
+    return {"p": float(p_value), "odds_ratio": float(odds_ratio)}
+
+
+def mannwhitney_pair(
+    table: StatTable,
+    *,
+    rq: str,
+    analysis: str,
+    trait: str,
+    group_by: str,
+    a_label: str,
+    b_label: str,
+    a_values: list[float],
+    b_values: list[float],
+    notes: str = "",
+) -> dict[str, object]:
+    """One Mann-Whitney U row with Cliff's delta (no omnibus/pairs loop)."""
+    a = np.asarray(a_values, dtype=float)
+    b = np.asarray(b_values, dtype=float)
+    if a.size == 0 or b.size == 0:
+        table.add(rq=rq, analysis=analysis, trait=trait, group_by=group_by,
+                  group_a=a_label, group_b=b_label, n_a=int(a.size),
+                  n_b=int(b.size), test="mann_whitney_u",
+                  notes="skipped: empty group;" + notes)
+        return {"p": math.nan, "U": math.nan, "cliffs_delta": math.nan}
+    u_stat, p_value = stats.mannwhitneyu(a, b, alternative="two-sided")
+    delta = 2.0 * u_stat / (len(a) * len(b)) - 1.0
+    table.add(
+        rq=rq, analysis=analysis, trait=trait, group_by=group_by,
+        group_a=a_label, group_b=b_label, n_a=int(a.size), n_b=int(b.size),
+        mean_a=float(a.mean()), mean_b=float(b.mean()),
+        median_a=float(np.median(a)), median_b=float(np.median(b)),
+        test="mann_whitney_u", statistic=u_stat, p_value=p_value,
+        effect=delta, notes="cliffs_delta;two_sided;" + notes,
+    )
+    return {"p": float(p_value), "U": float(u_stat),
+            "cliffs_delta": float(delta)}
+
+
+def entity_shift_counts(
+    units: list[dict[str, str]],
+    key_func,
+) -> tuple[dict[str, list[int]], dict[str, dict[str, str]]]:
+    """``{entity: [n_shifted, n_reliable]}`` + one metadata row per entity."""
+    counts: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    meta: dict[str, dict[str, str]] = {}
+    for unit in units:
+        if not is_reliable(unit):
+            continue
+        key = key_func(unit)
+        counts[key][1] += 1
+        counts[key][0] += int(is_shifted(unit))
+        meta.setdefault(key, unit)
+    return dict(counts), meta
+
+
+def add_rate_analysis(
+    table: StatTable,
+    *,
+    rq: str,
+    analysis: str,
+    trait: str,
+    counts: dict[str, list[int]],
+    meta: dict[str, dict[str, str]],
+    order: tuple[str, ...],
+    entity_label: str,
+    notes: str = "",
+) -> dict[str, object]:
+    """Per-entity shift rates by superpopulation: descriptives + KW + pairs."""
+    groups: dict[str, list[float]] = {pop: [] for pop in order}
+    totals: dict[str, list[int]] = {pop: [0, 0] for pop in order}
+    for key, (n_shifted, n_reliable) in counts.items():
+        pop = meta[key].get("superpopulation", "")
+        if pop not in groups or n_reliable <= 0:
+            continue
+        groups[pop].append(n_shifted / n_reliable)
+        totals[pop][0] += n_shifted
+        totals[pop][1] += n_reliable
+    for pop in order:
+        values = groups[pop]
+        if not values:
+            continue
+        d = describe(values)
+        table.add(
+            rq=rq, analysis=analysis, trait=trait,
+            group_by="superpopulation", group_a=pop, n_a=d["n"],
+            mean_a=d["mean"], median_a=d["median"], test="descriptive",
+            notes=f"rate=n_shifted/n_reliable;entity={entity_label};"
+                  f"pooled_units={totals[pop][0]}/{totals[pop][1]};"
+                  f"sd={_fmt(d['sd'])};q1={_fmt(d['q1'])};q3={_fmt(d['q3'])};"
+                  f"{notes}",
+        )
+    result = kruskal_pairwise(
+        table, rq=rq, analysis=analysis, trait=trait,
+        group_by="superpopulation", groups=groups, order=order,
+        notes=f"rate=n_shifted/n_reliable;entity={entity_label};"
+              f"unassigned_excluded;{notes}",
+    )
+    result["groups"] = groups
+    result["totals"] = totals
+    return result
+
+
+def array_position(unit: dict[str, str]) -> str:
+    """``first_unit`` / ``interior_unit`` / ``last_unit`` / ``single_unit``."""
+    n_units = int(unit["array_n_units"])
+    index = int(unit["unit_index"])
+    if n_units < 2:
+        return "single_unit"
+    if index == 0:
+        return "first_unit"
+    if index == n_units - 1:
+        return "last_unit"
+    return "interior_unit"
+
+
+def core_igs_values(
+    units: list[dict[str, str]],
+) -> tuple[list[float], list[float], dict[str, int]]:
+    """Paired ``45S`` anchor and ``IGS = unit_len - anchor_len`` lengths.
+
+    Only reliable units with a non-negative IGS length enter the decomposition.
+    """
+    anchor: list[float] = []
+    igs: list[float] = []
+    n_unreliable = 0
+    n_negative = 0
+    for unit in units:
+        if not is_reliable(unit):
+            n_unreliable += 1
+            continue
+        anchor_len = int(unit["anchor_len"])
+        igs_len = int(unit["unit_len"]) - anchor_len
+        if igs_len < 0:
+            n_negative += 1
+            continue
+        anchor.append(anchor_len)
+        igs.append(igs_len)
+    return anchor, igs, {"n_unreliable": n_unreliable,
+                         "n_negative_igs": n_negative}
+
+
+def analyse_core_igs(units: list[dict[str, str]],
+                     table: StatTable) -> dict[str, object]:
+    """``45S`` core vs ``IGS`` variance decomposition (RQ2)."""
+    anchor, igs, counts = core_igs_values(units)
+    common = ("len_reliable=True;igs_len>=0;unit=unit;"
+              "igs_len=unit_len-anchor_len")
+    d_anchor = table.describe(
+        rq="RQ2", analysis="core_igs_variance", trait="anchor_len_45s",
+        group_by="component", label="45S_core", values=anchor,
+        notes=common + ";transcribed_region")
+    d_igs = table.describe(
+        rq="RQ2", analysis="core_igs_variance", trait="igs_len",
+        group_by="component", label="IGS", values=igs,
+        notes=common + ";intergenic_spacer")
+    result: dict[str, object] = {"anchor": d_anchor, "igs": d_igs,
+                                 **counts}
+    if len(anchor) > 1 and len(igs) > 1:
+        lev_stat, lev_p = stats.levene(anchor, igs, center="median")
+        var_a = float(np.var(anchor, ddof=1))
+        var_i = float(np.var(igs, ddof=1))
+        ratio = var_i / var_a if var_a > 0 else math.nan
+        table.add(
+            rq="RQ2", analysis="core_igs_variance",
+            trait="anchor_vs_igs_variance", group_by="component",
+            group_a="45S_core", group_b="IGS", n_a=len(anchor),
+            n_b=len(igs), test="levene", statistic=lev_stat,
+            p_value=lev_p, effect=ratio,
+            notes=f"center=median;effect=variance_ratio_IGS_over_45S;"
+                  f"var_45S={_fmt(var_a)};var_IGS={_fmt(var_i)};{common}",
+        )
+        result["levene"] = {"statistic": float(lev_stat),
+                            "p": float(lev_p), "variance_ratio": ratio,
+                            "var_45s": var_a, "var_igs": var_i}
+    result["mwu"] = mannwhitney_pair(
+        table, rq="RQ2", analysis="core_igs_variance",
+        trait="component_length", group_by="component",
+        a_label="45S_core", b_label="IGS", a_values=anchor, b_values=igs,
+        notes="distribution_comparison_not_a_variance_test;" + common)
+    return result
+
+
 # --------------------------------------------------------------------------- #
 # Derived quantities (all reuse Stage 3 columns verbatim)
 # --------------------------------------------------------------------------- #
@@ -417,6 +680,7 @@ def diploid_totals(haplotype_rows: list[dict[str, str]],
             "sample_id": sample,
             "superpopulation": first.get("superpopulation", ""),
             "population_abbreviation": first.get("population_abbreviation", ""),
+            "sex": first.get("sex", ""),
             "phasing": first.get("phasing", ""),
             "assembly_method": first.get("assembly_method", ""),
             "n_haplotypes": len(haps),
@@ -426,6 +690,116 @@ def diploid_totals(haplotype_rows: list[dict[str, str]],
             "n_arrays_complete": sum(int(row["n_arrays_complete"]) for row in rows),
         })
     return out
+
+
+def paired_haplotypes(
+    haplotype_rows: list[dict[str, str]],
+) -> list[tuple[str, dict[str, str], dict[str, str], dict[str, str]]]:
+    """``(sample_id, hap1_row, hap2_row, metadata_row)`` for complete pairs."""
+    per_sample: dict[str, dict[str, dict[str, str]]] = defaultdict(dict)
+    meta: dict[str, dict[str, str]] = {}
+    for row in haplotype_rows:
+        per_sample[row["sample_id"]][row["hap"]] = row
+        meta.setdefault(row["sample_id"], row)
+    pairs = []
+    for sample in sorted(per_sample):
+        haps = per_sample[sample]
+        if "hap1" in haps and "hap2" in haps:
+            pairs.append((sample, haps["hap1"], haps["hap2"], meta[sample]))
+    return pairs
+
+
+def analyse_homologs(haplotype_rows: list[dict[str, str]],
+                     table: StatTable) -> dict[str, object]:
+    """Within-individual homologue correlation and parent-of-origin symmetry.
+
+    ``hap1`` is the paternal haplotype (``pat``) and ``hap2`` the maternal one
+    (``mat``) in the trio-phased cohort; Hi-C-phased samples have no parental
+    origin, so they test a plain ``hap1`` vs ``hap2`` symmetry instead.
+    """
+    pairs = paired_haplotypes(haplotype_rows)
+    hifiasm = [pair for pair in pairs
+               if pair[1]["assembly_method"] == "hifiasm"
+               and pair[2]["assembly_method"] == "hifiasm"]
+    result: dict[str, object] = {
+        "n_pairs": len(pairs), "n_pairs_hifiasm": len(hifiasm),
+        "spearman": {}, "wilcoxon": {},
+    }
+
+    def add_spearman(subset, label: str, note: str) -> dict[str, object]:
+        x = [float(h1["n_units"]) for _s, h1, _h2, _m in subset]
+        y = [float(h2["n_units"]) for _s, _h1, h2, _m in subset]
+        if len(x) >= 3 and (len(set(x)) > 1 or len(set(y)) > 1):
+            rho, p_value = stats.spearmanr(x, y)
+        else:
+            rho, p_value = math.nan, math.nan
+        table.add(
+            rq="RQ1", analysis="homolog_cnv_correlation",
+            trait="haploid_total_cnv", group_by="cohort_subset",
+            group_a=label, group_b="hap1_vs_hap2", n_a=len(x), n_b=len(y),
+            mean_a=describe(x)["mean"], mean_b=describe(y)["mean"],
+            median_a=describe(x)["median"], median_b=describe(y)["median"],
+            test="spearman", statistic=rho, p_value=p_value, effect=rho,
+            notes=f"spearman_rho;n_pairs={len(x)};{note}",
+        )
+        return {"rho": float(rho), "p": float(p_value), "n": len(x)}
+
+    def add_wilcoxon(subset, phasing: str, a_label: str, b_label: str,
+                     note: str) -> dict[str, object]:
+        x = np.array([float(h1["n_units"]) for _s, h1, _h2, _m in subset])
+        y = np.array([float(h2["n_units"]) for _s, _h1, h2, _m in subset])
+        n_pairs = len(x)
+        diff = x - y
+        nonzero = diff != 0
+        n_nonzero = int(nonzero.sum())
+        if n_pairs == 0 or n_nonzero == 0:
+            table.add(
+                rq="RQ1", analysis="homolog_cnv_wilcoxon",
+                trait="haploid_total_cnv", group_by="phasing",
+                group_a=a_label, group_b=b_label, n_a=n_pairs, n_b=n_pairs,
+                test="wilcoxon_signed_rank",
+                notes=f"skipped: {'empty cohort' if n_pairs == 0 else 'all differences zero'};"
+                      f"n_pairs={n_pairs};{note}",
+            )
+            return {"p": math.nan, "statistic": math.nan,
+                    "rank_biserial": math.nan, "n": n_pairs}
+        stat, p_value = stats.wilcoxon(x, y, alternative="two-sided",
+                                       zero_method="wilcox")
+        ranks = stats.rankdata(np.abs(diff[nonzero]))
+        w_plus = float(ranks[diff[nonzero] > 0].sum())
+        w_minus = float(ranks[diff[nonzero] < 0].sum())
+        rank_biserial = ((w_plus - w_minus) / (w_plus + w_minus)
+                         if (w_plus + w_minus) else math.nan)
+        table.add(
+            rq="RQ1", analysis="homolog_cnv_wilcoxon",
+            trait="haploid_total_cnv", group_by="phasing",
+            group_a=a_label, group_b=b_label, n_a=n_pairs, n_b=n_pairs,
+            mean_a=float(x.mean()), mean_b=float(y.mean()),
+            median_a=float(np.median(x)), median_b=float(np.median(y)),
+            test="wilcoxon_signed_rank", statistic=stat, p_value=p_value,
+            effect=rank_biserial,
+            notes=f"rank_biserial;n_pairs={n_pairs};n_nonzero={n_nonzero};"
+                  f"zero_method=wilcox;{note}",
+        )
+        return {"p": float(p_value), "statistic": float(stat),
+                "rank_biserial": float(rank_biserial), "n": n_pairs}
+
+    result["spearman"]["all"] = add_spearman(
+        pairs, "all_individuals", "N=231;hap1_vs_hap2;unit=individual")
+    result["spearman"]["hifiasm"] = add_spearman(
+        hifiasm, "hifiasm_only", "assembly_method=hifiasm;N=226;"
+                                  "hap1_vs_hap2;unit=individual")
+    trio = [pair for pair in pairs if pair[3]["phasing"] == "trio"]
+    hic = [pair for pair in pairs if pair[3]["phasing"] == "hic"]
+    result["wilcoxon"]["trio"] = add_wilcoxon(
+        trio, "trio", "pat(hap1)", "mat(hap2)",
+        "phasing=trio;pat=hap1;mat=hap2;unit=individual")
+    result["wilcoxon"]["hic"] = add_wilcoxon(
+        hic, "hic", "hap1", "hap2",
+        "phasing=hic;no_parental_origin;unit=individual")
+    result["n_trio"] = len(trio)
+    result["n_hic"] = len(hic)
+    return result
 
 
 def units_with_context(units: list[dict[str, str]],
@@ -609,6 +983,66 @@ def analyse_rq1(units: list[dict[str, str]], arrays: list[dict[str, str]],
                          "chr", "n_units_complete"),
         order=ACRO, notes="scope=haplotype_chr;n_arrays_complete>0;"
                           "unit=haplotype-chromosome")
+
+    # ---- hifiasm-only superpopulation tests --------------------------------
+    # verkko collapses arrays (mean ~14.6 copies vs ~112.3 in hifiasm) and 8/10
+    # verkko haplotypes sit in EUR, so the pooled superpopulation tests are
+    # confounded by assembly method.  Repeat the CNV tests within hifiasm.
+    haplo_hif = [row for row in haplo
+                 if row["assembly_method"] == "hifiasm"]
+    diplo_hif = [row for row in diplo
+                 if row["assembly_method"] == "hifiasm"]
+    result["n_hifiasm_haplotypes"] = len(haplo_hif)
+    result["n_hifiasm_individuals"] = len(diplo_hif)
+    result["kw_haploid_superpop_hifiasm"] = kruskal_pairwise(
+        table, rq="RQ1", analysis="cnv_superpopulation_hifiasm_only",
+        trait="haploid_total_cnv", group_by="superpopulation",
+        groups=groups_by(_superpop_rows(haplo_hif), "superpopulation",
+                         "n_units"),
+        order=SUPERPOPS,
+        notes=f"assembly_method=hifiasm;unit=haplotype;n={len(haplo_hif)};"
+              "unassigned_excluded;stratified_to_remove_assembly_confounding")
+    result["kw_diploid_superpop_hifiasm"] = kruskal_pairwise(
+        table, rq="RQ1", analysis="cnv_superpopulation_hifiasm_only",
+        trait="diploid_total_cnv", group_by="superpopulation",
+        groups=groups_by(_superpop_rows(diplo_hif), "superpopulation",
+                         "n_units"),
+        order=SUPERPOPS,
+        notes=f"assembly_method=hifiasm;unit=individual;n={len(diplo_hif)};"
+              "derived_from=haplotype;unassigned_excluded;"
+              "stratified_to_remove_assembly_confounding")
+
+    # ---- sensitivity: all chromosome-assigned arrays, no Complete filter ---
+    assigned_arrays = [row for row in arrays if row["chr"] in ACRO]
+    result["n_assigned_arrays_all_status"] = len(assigned_arrays)
+    result["kw_all_assigned_chr"] = kruskal_pairwise(
+        table, rq="RQ1", analysis="cnv_chromosome_all_assigned_sensitivity",
+        trait="array_cnv_all_assigned", group_by="chr",
+        groups=groups_by(assigned_arrays, "chr", "n_units"),
+        order=ACRO,
+        notes=f"status=Complete+Truncated;unit=array;n={len(assigned_arrays)};"
+              "unassigned_excluded;sensitivity_no_Complete_flank_filter")
+
+    # ---- biological sex ----------------------------------------------------
+    sex_values = {
+        sex: [int(row["n_units"]) for row in diplo if row["sex"] == sex]
+        for sex in ("female", "male")
+    }
+    for sex, values in sex_values.items():
+        table.describe(
+            rq="RQ1", analysis="cnv_by_sex", trait="diploid_total_cnv",
+            group_by="sex", label=sex, values=values,
+            notes="unit=individual;derived_from=haplotype;"
+                  "sex_from_hprc_metadata")
+    result["sex_mwu"] = mannwhitney_pair(
+        table, rq="RQ1", analysis="cnv_by_sex", trait="diploid_total_cnv",
+        group_by="sex", a_label="female", b_label="male",
+        a_values=sex_values["female"], b_values=sex_values["male"],
+        notes="unit=individual;derived_from=haplotype;"
+              "sex_from_hprc_metadata")
+
+    # ---- within-individual homologues (RQ1) --------------------------------
+    result["homologs"] = analyse_homologs(haplo, table)
     return result
 
 
@@ -662,6 +1096,26 @@ def analyse_qc_rates(arrays: list[dict[str, str]],
                 trait="array_status", group_by="superpopulation",
                 counts=by_superpop, labels=("Complete", "Truncated"),
                 notes=note)
+
+    # hifiasm-only phasing comparison: verkko is 8/10 hic and collapses arrays,
+    # so the pooled trio/hic recovery contrast is partly an assembly contrast.
+    by_phasing_hif: dict[str, dict[str, int]] = {
+        "trio": {"Complete": 0, "Truncated": 0},
+        "hic": {"Complete": 0, "Truncated": 0},
+    }
+    for row in arrays:
+        if row["assembly_method"] != "hifiasm":
+            continue
+        bucket = by_phasing_hif.setdefault(
+            row["phasing"], {"Complete": 0, "Truncated": 0})
+        bucket[row["status"]] = bucket.get(row["status"], 0) + 1
+    by_phasing_hif = {key: by_phasing_hif[key] for key in ("trio", "hic")}
+    result["by_phasing_hifiasm"] = by_phasing_hif
+    contingency(
+        table, rq="RQ1", analysis="qc_status_by_phasing_hifiasm_only",
+        trait="array_status", group_by="phasing", counts=by_phasing_hif,
+        labels=("Complete", "Truncated"), order=("trio", "hic"),
+        notes=note + ";assembly_method=hifiasm;fisher_exact_2x2")
     return result
 
 
@@ -771,10 +1225,15 @@ def analyse_rq2(units: list[dict[str, str]], arrays: list[dict[str, str]],
                 counts={chrom: by_chr[chrom] for chrom in ACRO},
                 labels=("Length shift", "Canonical"), order=ACRO,
                 notes=note + ";acrocentric_unassigned_excluded")
-    contingency(table, rq="RQ2", analysis="shift_by_superpopulation",
-                trait="length_shifted", group_by="superpopulation",
-                counts=by_superpop, labels=("Length shift", "Canonical"),
-                order=SUPERPOPS, notes=note)
+    # Unit-level superpopulation counts stay descriptive: units within one
+    # haplotype/individual are not independent, so a unit-level chi-square is
+    # pseudoreplicated.  Inference uses per-entity rates below.
+    descriptive_rates(
+        table, rq="RQ2", analysis="shift_by_superpopulation",
+        trait="length_shifted", group_by="superpopulation",
+        counts=by_superpop, labels=("Length shift", "Canonical"),
+        event="Length shift", order=SUPERPOPS,
+        notes=note + ";use_per_individual_or_per_haplotype_rate_tests")
     contingency(table, rq="RQ2", analysis="shift_by_assembly_method",
                 trait="length_shifted", group_by="assembly_method",
                 counts=by_method, labels=("Length shift", "Canonical"),
@@ -783,6 +1242,49 @@ def analyse_rq2(units: list[dict[str, str]], arrays: list[dict[str, str]],
                 trait="length_shifted", group_by="phasing",
                 counts=by_phasing, labels=("Length shift", "Canonical"),
                 notes=note)
+
+    # ---- pseudoreplication-free superpopulation tests ----------------------
+    # One rate per individual (n_shifted/n_reliable over both haplotypes) and
+    # one per haplotype; the entity, not the unit, is the independent sample.
+    rate_tests: dict[str, object] = {}
+    rate_specs = (
+        ("individual", lambda u: u["sample_id"],
+         "shift_rate_superpopulation_per_individual",
+         "individual_shift_rate"),
+        ("haplotype", lambda u: u["tag"],
+         "shift_rate_superpopulation_per_haplotype",
+         "haplotype_shift_rate"),
+    )
+    for entity, key_func, analysis, trait in rate_specs:
+        counts, meta = entity_shift_counts(reliable, key_func)
+        rate_tests[entity] = add_rate_analysis(
+            table, rq="RQ2", analysis=analysis, trait=trait,
+            counts=counts, meta=meta, order=SUPERPOPS,
+            entity_label=entity,
+            notes="scope=all_reliable_units;"
+                  f"n_{entity}s={len(counts)}")
+        rate_tests[entity]["n_entities"] = len(counts)
+
+    complete_reliable = [unit for unit in reliable
+                         if unit["status"] == "Complete"]
+    for entity, key_func, analysis, trait in rate_specs:
+        counts, meta = entity_shift_counts(complete_reliable, key_func)
+        key = f"{entity}_complete_only"
+        rate_tests[key] = add_rate_analysis(
+            table, rq="RQ2",
+            analysis=f"{analysis}_complete_only",
+            trait=f"{trait}_complete_only",
+            counts=counts, meta=meta, order=SUPERPOPS,
+            entity_label=entity,
+            notes="scope=Complete_arrays_only;any_chromosome;"
+                  f"n_{entity}s_with_data={len(counts)};"
+                  "entities_without_a_reliable_Complete_unit_excluded")
+        rate_tests[key]["n_entities"] = len(counts)
+    result["rate_tests"] = rate_tests
+    result["n_complete_reliable_units"] = len(complete_reliable)
+
+    # ---- 45S core vs IGS variance decomposition ----------------------------
+    result["core_igs"] = analyse_core_igs(units, table)
 
     # ---- inversions: array-level presence ---------------------------------
     status_counts: dict[str, dict[str, int]] = {"Complete": {}, "Truncated": {}}
@@ -813,60 +1315,97 @@ def analyse_rq2(units: list[dict[str, str]], arrays: list[dict[str, str]],
 
 def analyse_boundaries(units: list[dict[str, str]], arrays: list[dict[str, str]],
                        table: StatTable) -> dict[str, object]:
-    """Test whether length shifts enrich at array edges (``unit_index`` 0 / last).
+    """Array-position shift analysis with the length-estimator artifact removed.
 
-    Only arrays with >= 2 units are used, so "first/last" is meaningful, and only
-    reliable unit lengths.  Note that edge units are measured with different
-    methods (``next_start`` for the first unit, ``end-start`` for the last), so
-    the result is reported with that caveat.
+    ``first_unit`` and ``interior_unit`` both use ``next_start`` spacing, so
+    they are directly comparable.  ``last_unit`` uses ``end - start`` (the
+    final RDNA interval is stretched through the IGS), which artificially
+    inflates its shift rate (65.2 % vs 23.6 %); it is therefore reported as its
+    own group and is **never pooled** with first units as a single "boundary".
+    The valid edge test is ``first_unit`` vs ``interior_unit`` (Fisher exact
+    for shift rate, Mann-Whitney U for ``|dev_from_canonical|``).
     """
     ctx = units_with_context(units, arrays)
     usable = [unit for unit in ctx
               if is_reliable(unit) and int(unit["array_n_units"]) >= 2]
-    boundary: list[dict[str, str]] = []
-    interior: list[dict[str, str]] = []
-    for unit in usable:
-        index = int(unit["unit_index"])
-        last = int(unit["array_n_units"]) - 1
-        (boundary if index == 0 or index == last else interior).append(unit)
-
-    counts = {
-        "boundary": {"Length shift": sum(1 for u in boundary if is_shifted(u)),
-                     "Canonical": sum(1 for u in boundary if not is_shifted(u))},
-        "interior": {"Length shift": sum(1 for u in interior if is_shifted(u)),
-                     "Canonical": sum(1 for u in interior if not is_shifted(u))},
+    positions: dict[str, list[dict[str, str]]] = {
+        "first_unit": [], "interior_unit": [], "last_unit": [],
     }
-    contingency(table, rq="RQ2", analysis="shift_at_array_boundary",
-                trait="length_shifted", group_by="unit_position",
-                counts=counts, labels=("Length shift", "Canonical"),
-                order=("boundary", "interior"),
-                notes="boundary=unit_index_0_or_last;arrays_with_ge2_units;"
-                      "len_reliable_only")
-    kruskal_pairwise(
-        table, rq="RQ2", analysis="deviation_at_array_boundary",
+    for unit in usable:
+        positions[array_position(unit)].append(unit)
+    order = ("first_unit", "interior_unit", "last_unit")
+    counts = {
+        label: {
+            "Length shift": sum(1 for u in positions[label] if is_shifted(u)),
+            "Canonical": sum(1 for u in positions[label]
+                             if not is_shifted(u)),
+        }
+        for label in order
+    }
+    methods = {
+        label: "+".join(sorted({u["len_method"] for u in positions[label]}))
+        for label in order
+    }
+    common = "arrays_with_ge2_units;len_reliable_only;unit=unit"
+    for label in order:
+        table.describe(
+            rq="RQ2", analysis="shift_at_array_position", trait="unit_len",
+            group_by="unit_position", label=label,
+            values=[int(u["unit_len"]) for u in positions[label]],
+            notes=f"{common};len_method={methods[label]}")
+    descriptive_rates(
+        table, rq="RQ2", analysis="shift_at_array_position",
+        trait="length_shifted", group_by="unit_position", counts=counts,
+        labels=("Length shift", "Canonical"), event="Length shift",
+        order=order,
+        notes=common + ";first_and_interior_use_next_start;"
+              "last_unit_uses_end_minus_start")
+    table.add(
+        rq="RQ2", analysis="shift_at_array_position",
+        trait="length_estimator_note", group_by="unit_position",
+        group_a="last_unit", n_a=len(positions["last_unit"]),
+        test="descriptive",
+        notes="last_unit uses end_minus_start (final RDNA interval is "
+              "stretched through the IGS); first_unit and interior_unit use "
+              "next_start; NEVER pool first+last as a single boundary group")
+    for label in order:
+        n = len(positions[label])
+        shifted_n = counts[label]["Length shift"]
+        table.add(
+            rq="RQ2", analysis="shift_at_array_position",
+            trait="position_share", group_by="unit_position",
+            group_a=label, n_a=n,
+            mean_a=(shifted_n / n if n else math.nan), test="descriptive",
+            notes=f"shifted={shifted_n}/{n};"
+                  f"rate={_fmt(100 * shifted_n / n if n else math.nan, 3)}%;"
+                  f"{common};len_method={methods[label]}")
+
+    comparable = {"first_unit": counts["first_unit"],
+                  "interior_unit": counts["interior_unit"]}
+    fisher = fisher_pair(
+        table, rq="RQ2", analysis="shift_first_vs_interior_unit",
+        trait="length_shifted", group_by="unit_position", counts=comparable,
+        labels=("Length shift", "Canonical"), event="Length shift",
+        order=("first_unit", "interior_unit"),
+        notes="both_use_next_start;same_length_estimator;" + common)
+    deviation = mannwhitney_pair(
+        table, rq="RQ2", analysis="deviation_first_vs_interior_unit",
         trait="abs_dev_from_canonical", group_by="unit_position",
-        groups={"boundary": [abs(int(u["dev_from_canonical"])) for u in boundary],
-                "interior": [abs(int(u["dev_from_canonical"])) for u in interior]},
-        order=("boundary", "interior"),
-        notes="arrays_with_ge2_units;len_reliable_only;"
-              "edge_length_methods_differ")
-    for label, members in (("boundary", boundary), ("interior", interior)):
-        table.describe(rq="RQ2", analysis="deviation_at_array_boundary",
-                       trait="unit_len", group_by="unit_position", label=label,
-                       values=[int(u["unit_len"]) for u in members],
-                       notes="arrays_with_ge2_units;len_reliable_only")
-    table.add(rq="RQ2", analysis="shift_at_array_boundary",
-              trait="boundary_share_of_shifted", group_by="unit_position",
-              group_a="all_units", n_a=len(boundary) + len(interior),
-              mean_a=(len(boundary) / (len(boundary) + len(interior))
-                      if (boundary or interior) else math.nan),
-              test="descriptive",
-              notes=f"boundary_units={len(boundary)};"
-                    f"interior_units={len(interior)};"
-                    f"boundary_shifted={counts['boundary']['Length shift']};"
-                    f"interior_shifted={counts['interior']['Length shift']}")
-    return {"counts": counts, "n_boundary": len(boundary),
-            "n_interior": len(interior)}
+        a_label="first_unit", b_label="interior_unit",
+        a_values=[abs(int(u["dev_from_canonical"]))
+                  for u in positions["first_unit"]],
+        b_values=[abs(int(u["dev_from_canonical"]))
+                  for u in positions["interior_unit"]],
+        notes="both_use_next_start;same_length_estimator;" + common)
+    return {
+        "counts": counts,
+        "methods": methods,
+        "n_first": len(positions["first_unit"]),
+        "n_interior": len(positions["interior_unit"]),
+        "n_last": len(positions["last_unit"]),
+        "fisher": fisher,
+        "deviation_mwu": deviation,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -922,6 +1461,9 @@ def _kw_analysis(key: str) -> str:
         "kw_complete_chr": "cnv_chromosome_complete_only",
         "kw_haplotype_chr_complete": "cnv_chromosome_complete_only",
         "kw_haplotype_chr_complete_positive": "cnv_chromosome_complete_only",
+        "kw_haploid_superpop_hifiasm": "cnv_superpopulation_hifiasm_only",
+        "kw_diploid_superpop_hifiasm": "cnv_superpopulation_hifiasm_only",
+        "kw_all_assigned_chr": "cnv_chromosome_all_assigned_sensitivity",
     }[key]
 
 
@@ -998,10 +1540,19 @@ def build_summary(rq1: dict[str, object], qc: dict[str, object],
          "haploid_total_cnv"),
         ("diploid total CNV by superpopulation", "kw_diploid_superpop",
          "diploid_total_cnv"),
+        (f"hifiasm-only haploid CNV by superpopulation "
+         f"(N={rq1['n_hifiasm_haplotypes']})",
+         "kw_haploid_superpop_hifiasm", "haploid_total_cnv"),
+        (f"hifiasm-only diploid CNV by superpopulation "
+         f"(N={rq1['n_hifiasm_individuals']})",
+         "kw_diploid_superpop_hifiasm", "diploid_total_cnv"),
         ("haploid Complete-only CNV by superpopulation",
          "kw_haploid_complete_superpop", "haploid_complete_cnv"),
         ("Complete-array CNV by chromosome", "kw_complete_chr",
          "complete_array_cnv"),
+        (f"all-assigned-array CNV by chromosome, Complete+Truncated "
+         f"(sensitivity, N={rq1['n_assigned_arrays_all_status']})",
+         "kw_all_assigned_chr", "array_cnv_all_assigned"),
         ("Complete CNV per haplotype-chromosome (zeros included)",
          "kw_haplotype_chr_complete", "haplotype_chr_complete_cnv"),
         ("Complete CNV per haplotype-chromosome (>=1 Complete array)",
@@ -1051,6 +1602,53 @@ def build_summary(rq1: dict[str, object], qc: dict[str, object],
             parts.append(f"{group} {counts.get('Complete', 0)}/{total} "
                          f"({rate:.1f}%)")
         add(f"    {label:<16s} " + "; ".join(parts))
+    hif = _row_for(rows_cnv, "qc_status_by_phasing_hifiasm_only",
+                   "fisher_exact")
+    if hif:
+        add(f"    hifiasm-only trio vs hic Complete recovery: "
+            f"Fisher p = {_p(hif.get('p_value'))} "
+            f"(OR = {_num(hif.get('effect'), 3)})")
+        parts = []
+        for group, counts in qc["by_phasing_hifiasm"].items():
+            total = sum(counts.values())
+            rate = 100 * counts.get("Complete", 0) / total if total else 0.0
+            parts.append(f"{group} {counts.get('Complete', 0)}/{total} "
+                         f"({rate:.1f}%)")
+        add(f"    {'hifiasm phasing':<16s} " + "; ".join(parts))
+    add("")
+    add("Within-individual homologue CNV (paired hap1/hap2 per individual)")
+    hom = rq1["homologs"]
+    for key, label in (("all", "all individuals"),
+                       ("hifiasm", "hifiasm only")):
+        sp = hom["spearman"][key]
+        add(f"  Spearman rho, {label:<15s} N = {_int(sp['n'])}: "
+            f"rho = {_num(sp['rho'], 3)}  p = {_p(sp['p'])}")
+    for key, label in (("trio", "trio: pat(hap1) vs mat(hap2)"),
+                       ("hic", "hic:  hap1 vs hap2")):
+        wx = hom["wilcoxon"][key]
+        add(f"  Wilcoxon signed-rank, {label:<30s} N = {_int(wx['n'])}: "
+            f"p = {_p(wx['p'])}  rank-biserial = "
+            f"{_num(wx['rank_biserial'], 3)}")
+    add("")
+    add("Biological sex (diploid total CNV, Mann-Whitney U)")
+    sex = rq1["sex_mwu"]
+    female = _desc(rows_cnv, "cnv_by_sex", "diploid_total_cnv", "female")
+    male = _desc(rows_cnv, "cnv_by_sex", "diploid_total_cnv", "male")
+    add(f"  female n = {_int(female.get('n_a'))} mean = "
+        f"{_num(female.get('mean_a'))} median = {_num(female.get('median_a'))};"
+        f" male n = {_int(male.get('n_a'))} mean = {_num(male.get('mean_a'))} "
+        f"median = {_num(male.get('median_a'))}")
+    add(f"  Mann-Whitney U = {_num(sex.get('U'), 1)}  "
+        f"p = {_p(sex.get('p'))}  Cliff d = {_num(sex.get('cliffs_delta'), 3)}")
+    add("")
+    add("Sensitivity: all chromosome-assigned arrays (Complete + Truncated)")
+    add(f"  Kruskal-Wallis across chr13/14/15/21/22, "
+        f"N = {_int(rq1['n_assigned_arrays_all_status'])} arrays: "
+        f"H = {_num(rq1['kw_all_assigned_chr'].get('H'), 2)}  "
+        f"p = {_p(rq1['kw_all_assigned_chr'].get('p'))}  "
+        f"epsilon^2 = {_num(rq1['kw_all_assigned_chr'].get('epsilon_sq'), 3)}")
+    add("  (no Complete flank filter; confirms the per-chromosome array-size "
+        "conclusion)")
     return "\n".join(out)
 
 
@@ -1108,6 +1706,9 @@ def build_rq2_summary(rq2: dict[str, object], boundary: dict[str, object],
         total = counts["Length shift"] + counts["Canonical"]
         rate = 100 * counts["Length shift"] / total if total else 0.0
         add(f"  {pop:<10s}{total:>8,}{counts['Length shift']:>9,}{rate:>8.1f}")
+    add("  (unit-level chi-square intentionally omitted: units are "
+        "pseudoreplicated")
+    add("   within haplotypes/individuals; use the per-entity rate tests below.)")
     add("")
     add("Tests (chi-square unless stated; Fisher exact added for 2x2 tables)")
     for label, analysis, test in (
@@ -1115,8 +1716,6 @@ def build_rq2_summary(rq2: dict[str, object], boundary: dict[str, object],
          "chi_square"),
         ("shift rate by chromosome (assigned only)",
          "shift_by_chromosome_assigned", "chi_square"),
-        ("shift rate by superpopulation", "shift_by_superpopulation",
-         "chi_square"),
         ("shift rate by assembly_method", "shift_by_assembly_method",
          "chi_square"),
         ("shift rate by phasing", "shift_by_phasing", "chi_square"),
@@ -1124,12 +1723,13 @@ def build_rq2_summary(rq2: dict[str, object], boundary: dict[str, object],
          "fisher_exact"),
         ("inverted arrays by chromosome", "inversion_by_chromosome",
          "chi_square"),
-        ("shift enrichment at array boundary", "shift_at_array_boundary",
-         "fisher_exact"),
-        ("|dev| boundary vs interior (Kruskal-Wallis)",
-         "deviation_at_array_boundary", "kruskal_wallis"),
-        ("|dev| boundary vs interior (Mann-Whitney U)",
-         "deviation_at_array_boundary", "mann_whitney_u"),
+        ("first vs interior unit shift (Fisher)",
+         "shift_first_vs_interior_unit", "fisher_exact"),
+        ("|dev| first vs interior (Mann-Whitney U)",
+         "deviation_first_vs_interior_unit", "mann_whitney_u"),
+        ("45S vs IGS variance (Levene)", "core_igs_variance", "levene"),
+        ("45S vs IGS distribution (Mann-Whitney U)",
+         "core_igs_variance", "mann_whitney_u"),
     ):
         row = _row_for(rows_sv, analysis, test)
         if not row:
@@ -1143,14 +1743,82 @@ def build_rq2_summary(rq2: dict[str, object], boundary: dict[str, object],
         add(f"  {label:<46s} {detail:<40s} p = {_p(row.get('p_value'))}  "
             f"n = {_int(row.get('n_a'))}")
     add("")
-    add("Array-boundary check (first/last unit vs interior, arrays with >= 2 units)")
-    add(f"  boundary units = {_int(boundary['n_boundary'])} "
-        f"({_int(boundary['counts']['boundary']['Length shift'])} shifted), "
-        f"interior units = {_int(boundary['n_interior'])} "
-        f"({_int(boundary['counts']['interior']['Length shift'])} shifted)")
-    add("  caveat: edge lengths come from different estimators (next_start for the")
-    add("  first unit, end-start for the final unit), so an edge effect can be")
-    add("  partly methodological; the test is reported for completeness.")
+    add("Superpopulation shift-rate tests on independent entities "
+        "(n_shifted / n_reliable)")
+    for key, label in (
+        ("individual", "per individual, all reliable units"),
+        ("haplotype", "per haplotype, all reliable units"),
+        ("individual_complete_only", "per individual, Complete arrays only"),
+        ("haplotype_complete_only", "per haplotype, Complete arrays only"),
+    ):
+        info = rq2["rate_tests"][key]
+        analysis = {
+            "individual": "shift_rate_superpopulation_per_individual",
+            "haplotype": "shift_rate_superpopulation_per_haplotype",
+            "individual_complete_only":
+                "shift_rate_superpopulation_per_individual_complete_only",
+            "haplotype_complete_only":
+                "shift_rate_superpopulation_per_haplotype_complete_only",
+        }[key]
+        n_sig = sum(
+            1 for row in rows_sv
+            if row.get("analysis") == analysis
+            and row.get("test") == "mann_whitney_u"
+            and row.get("significant_bh") == "yes")
+        add(f"  {label} (entities with data = {_int(info['n_entities'])})")
+        add(f"    Kruskal-Wallis p = {_p(info.get('p'))}  "
+            f"epsilon^2 = {_num(info.get('epsilon_sq'), 3)}  "
+            f"BH-significant pairs = {n_sig}/10")
+        for pop in SUPERPOPS:
+            values = info["groups"][pop]
+            if not values:
+                continue
+            shifted, total = info["totals"][pop]
+            add(f"    {pop:<4s} n = {len(values):<4d} "
+                f"median rate = {100 * float(np.median(values)):5.1f}%  "
+                f"mean = {100 * float(np.mean(values)):5.1f}%  "
+                f"pooled = {shifted}/{total}")
+    add("")
+    add("Array-position check (three separate groups; arrays with >= 2 units)")
+    for label in ("first_unit", "interior_unit", "last_unit"):
+        counts = boundary["counts"][label]
+        total = counts["Length shift"] + counts["Canonical"]
+        rate = 100 * counts["Length shift"] / total if total else 0.0
+        add(f"  {label:<15s} n = {total:>7,}  shifted = "
+            f"{counts['Length shift']:>7,} ({rate:5.1f}%)  "
+            f"len_method = {boundary['methods'][label]}")
+    add("  first_unit and interior_unit BOTH use next_start -> comparable;")
+    add("  last_unit uses end - start (the final RDNA interval is stretched "
+        "through the IGS).")
+    add("  -> The inflated last-unit rate is a length-estimator artifact, so "
+        "first and last")
+    add("     units are NOT pooled as a single 'boundary' group. The valid "
+        "edge test is")
+    add(f"     first_unit vs interior_unit: Fisher OR = "
+        f"{_num(boundary['fisher'].get('odds_ratio'), 3)}  "
+        f"p = {_p(boundary['fisher'].get('p'))};")
+    add(f"     Mann-Whitney U on |dev|: Cliff d = "
+        f"{_num(boundary['deviation_mwu'].get('cliffs_delta'), 3)}  "
+        f"p = {_p(boundary['deviation_mwu'].get('p'))}")
+    add("")
+    add("45S core vs IGS variance decomposition "
+        "(IGS = unit_len - anchor_len)")
+    core = rq2["core_igs"]
+    for label, key in (("45S core", "anchor"), ("IGS", "igs")):
+        d = core[key]
+        add(f"  {label:<9s} n = {int(d['n']):>7,}  median = "
+            f"{_num(d['median'], 0):>8s}  IQR = {_num(d['q1'], 0)}-"
+            f"{_num(d['q3'], 0)}  mean = {_num(d['mean'], 1)}  "
+            f"SD = {_num(d['sd'], 1)}")
+    lev = core.get("levene", {})
+    add(f"  Levene variance test: W = {_num(lev.get('statistic'), 2)}  "
+        f"p = {_p(lev.get('p'))}  "
+        f"variance ratio IGS/45S = {_num(lev.get('variance_ratio'), 1)}")
+    add(f"  Mann-Whitney U on component lengths: "
+        f"p = {_p(core['mwu'].get('p'))}  Cliff d = "
+        f"{_num(core['mwu'].get('cliffs_delta'), 3)}")
+    add(f"  excluded: {_int(core['n_unreliable'])} unreliable units, "
+        f"{_int(core['n_negative_igs'])} with negative IGS")
     add("")
     add("Caveats")
     add("  * only 568/13,523 arrays (4.2 %) pass both flank checks, so Complete-only")
@@ -1250,6 +1918,110 @@ def _self_test() -> int:
     check("unit_class unreliable",
           unit_class({"strand": "+", "len_reliable": "False",
                       "length_shifted": "True"}), "Unreliable")
+
+    check("position first", array_position(
+        {"array_n_units": "5", "unit_index": "0"}), "first_unit")
+    check("position interior", array_position(
+        {"array_n_units": "5", "unit_index": "2"}), "interior_unit")
+    check("position last", array_position(
+        {"array_n_units": "5", "unit_index": "4"}), "last_unit")
+    check("position single", array_position(
+        {"array_n_units": "1", "unit_index": "0"}), "single_unit")
+
+    igs_units = [
+        {"len_reliable": "True", "anchor_len": "13000", "unit_len": "44838"},
+        {"len_reliable": "True", "anchor_len": "13000", "unit_len": "12000"},
+        {"len_reliable": "False", "anchor_len": "13000", "unit_len": "44838"},
+    ]
+    anchor, igs, counts = core_igs_values(igs_units)
+    check("core/IGS excludes negative IGS and unreliable",
+          (anchor, igs, counts),
+          ([13000.0], [31838.0], {"n_unreliable": 1, "n_negative_igs": 1}))
+    core_table = StatTable()
+    core = analyse_core_igs(
+        [{"len_reliable": "True", "anchor_len": str(13000 + i),
+          "unit_len": str(44000 + 100 * i)} for i in range(8)], core_table)
+    check("core/IGS test rows",
+          {row["test"] for row in core_table.rows},
+          {"descriptive", "levene", "mann_whitney_u"})
+    check("core/IGS Levene present", "levene" in core, True)
+
+    fish_table = StatTable()
+    fish = fisher_pair(
+        fish_table, rq="RQ2", analysis="f", trait="length_shifted",
+        group_by="unit_position",
+        counts={"first_unit": {"Length shift": 10, "Canonical": 90},
+                "interior_unit": {"Length shift": 40, "Canonical": 60}},
+        labels=("Length shift", "Canonical"), event="Length shift",
+        order=("first_unit", "interior_unit"))
+    check("Fisher pair test row", fish_table.rows[0]["test"], "fisher_exact")
+    check("Fisher pair OR", round(fish["odds_ratio"], 3), 0.167)
+    check("Fisher pair p < 0.001", fish["p"] < 1e-3, True)
+
+    mwu_table = StatTable()
+    mwu = mannwhitney_pair(
+        mwu_table, rq="RQ1", analysis="m", trait="x", group_by="sex",
+        a_label="female", b_label="male",
+        a_values=[1, 2, 3], b_values=[4, 5, 6])
+    check("Mann-Whitney pair Cliff delta", mwu["cliffs_delta"], -1.0)
+    check("Mann-Whitney pair row n",
+          (mwu_table.rows[0]["n_a"], mwu_table.rows[0]["n_b"]), ("3", "3"))
+
+    rate_units = [
+        {"sample_id": "S1", "tag": "S1_hap1", "superpopulation": "EUR",
+         "len_reliable": "True", "length_shifted": "True"},
+        {"sample_id": "S1", "tag": "S1_hap1", "superpopulation": "EUR",
+         "len_reliable": "True", "length_shifted": "False"},
+        {"sample_id": "S1", "tag": "S1_hap2", "superpopulation": "EUR",
+         "len_reliable": "True", "length_shifted": "False"},
+        {"sample_id": "S2", "tag": "S2_hap1", "superpopulation": "AFR",
+         "len_reliable": "True", "length_shifted": "True"},
+    ]
+    counts, meta = entity_shift_counts(rate_units, lambda u: u["sample_id"])
+    check("per-entity shift counts",
+          (counts["S1"], counts["S2"], meta["S1"]["superpopulation"]),
+          ([1, 3], [1, 1], "EUR"))
+    rate_table = StatTable()
+    rate_res = add_rate_analysis(
+        rate_table, rq="RQ2", analysis="r", trait="rate",
+        counts=counts, meta=meta, order=SUPERPOPS,
+        entity_label="individual")
+    check("rate analysis has descriptives + omnibus",
+          [row["test"] for row in rate_table.rows],
+          ["descriptive", "descriptive", "kruskal_wallis"])
+    check("rate analysis groups",
+          (rate_res["groups"]["EUR"], rate_res["groups"]["AFR"]),
+          ([1 / 3], [1.0]))
+
+    hom_rows = []
+    for i, (n1, n2, phasing, method) in enumerate((
+            (10, 12, "trio", "hifiasm"),
+            (20, 18, "trio", "hifiasm"),
+            (30, 33, "hic", "verkko"))):
+        hom_rows.append({
+            "sample_id": f"S{i + 1}", "hap": "hap1", "n_units": str(n1),
+            "n_units_complete": "0", "n_arrays": "1",
+            "n_arrays_complete": "0", "superpopulation": "EUR",
+            "population_abbreviation": "GBR", "phasing": phasing,
+            "assembly_method": method,
+        })
+        hom_rows.append({
+            "sample_id": f"S{i + 1}", "hap": "hap2", "n_units": str(n2),
+            "n_units_complete": "0", "n_arrays": "1",
+            "n_arrays_complete": "0", "superpopulation": "EUR",
+            "population_abbreviation": "GBR", "phasing": phasing,
+            "assembly_method": method,
+        })
+    pairs = paired_haplotypes(hom_rows)
+    check("paired haplotypes", len(pairs), 3)
+    hom_table = StatTable()
+    hom = analyse_homologs(hom_rows, hom_table)
+    check("homolog cohort sizes",
+          (hom["n_pairs"], hom["n_pairs_hifiasm"],
+           hom["n_trio"], hom["n_hic"]), (3, 2, 2, 1))
+    check("homolog test rows",
+          {row["test"] for row in hom_table.rows},
+          {"spearman", "wilcoxon_signed_rank"})
 
     passed = sum(checks)
     print(f"  {passed}/{len(checks)} checks passed")

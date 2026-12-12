@@ -1,0 +1,56 @@
+# =============================================================================
+# config/snakemake.yaml -- paths, tool locations and per-rule resources for the
+# reproducible 4-stage 45S rDNA workflow (Snakefile + profiles/metacentrum/).
+#
+# All paths are absolute and anchored at the Project workspace, as required by
+# the project rules.  The heavy rules target the *existing* completion markers
+# (results/bed/<tag>.done and results/qc/array_qc/<tag>.done), so a dry run on
+# the current workspace must schedule 0 Stage 2 / Stage 3 jobs.
+# =============================================================================
+project_root: "/storage/brno2/home/patrik-chupac/PV269/Project"
+
+# ---- Snakemake itself (checked on skirit, 2026-12-12) -----------------------
+# Preferred: the existing Snakemake 7.32.4 in the user's verkko_env (no install,
+# no modification of any external environment).  Alternative: the cluster
+# module below.  If neither exists, docs/snakemake.md documents a Project-local
+# venv fallback (.envs/snakemake) -- never `pip install` into base/verkko_env.
+snakemake:
+  binary: "/storage/brno2/home/patrik-chupac/miniconda3/envs/verkko_env/bin/snakemake"
+  version: "7.32.4"
+  module: "snakemake/6.15.1-gcc-10.2.1-y2jhxcw"
+  module_version: "6.15.1"
+
+# Analysis Python (conda base: numpy/scipy/matplotlib stack).  The Stage 2/3
+# PBS scripts use their own validated andro-venv Python internally.
+python_bin: "/storage/brno2/home/patrik-chupac/miniconda3/bin/python"
+
+# ---- Inputs / completion tokens --------------------------------------------
+inputs:
+  manifest: "results/qc/manifest.tsv"
+  batch_tasks: "results/qc/batch_tasks.tsv"
+  units: "results/tables/units_master.tsv"
+  array_qc: "results/tables/array_qc.tsv"
+  cnv_summary: "results/tables/cnv_summary.tsv"
+
+# ---- Rule resources ---------------------------------------------------------
+# mem_mb / scratch_mb are MiB (PBS `mem=...mb`, `scratch_local=...mb`);
+# walltime is HH:MM:SS.  Stage 2 = scripts/02_andro_array.pbs sizing,
+# Stage 3 = scripts/03_map_and_qc.pbs sizing (minimap2 peaks at 14.0 GB).
+threads:
+  annotate_rdna: 2
+  map_and_qc: 4
+  local: 1
+
+resources:
+  annotate_rdna:
+    mem_mb: 8192
+    scratch_mb: 8192
+    walltime: "02:00:00"
+  map_and_qc:
+    mem_mb: 24576
+    scratch_mb: 10240
+    walltime: "02:00:00"
+  local:
+    mem_mb: 4096
+    scratch_mb: 1024
+    walltime: "01:00:00"

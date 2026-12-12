@@ -60,3 +60,24 @@ tmp/           local scratch                        (git-ignored)
 (0 rows on reverse-complemented input, even with `--partial`). Every haplotype therefore needs
 **two runs — forward and reverse-complement — merged with a `strand` column**, otherwise copy
 number is underestimated and `+`/`-` inversion frequencies cannot be computed.
+## Reproducible workflow (Snakemake)
+
+The full 4-stage pipeline is wrapped in `Snakefile` + `config/snakemake.yaml` +
+`profiles/metacentrum/config.yaml` (PBS Pro). It targets the existing
+completion markers, so the 462 finished Stage 2 and 462 Stage 3 jobs are not
+re-queued.
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+SMK=/storage/brno2/home/patrik-chupac/miniconda3/envs/verkko_env/bin/snakemake
+
+$SMK -n -p --profile profiles/metacentrum   # dry run: 0 jobs on this workspace
+$SMK --profile profiles/metacentrum         # human submits missing jobs via qsub
+$SMK --profile profiles/metacentrum dotplots  # optional dotplots
+```
+
+See `docs/snakemake.md` for the DAG, the two-step clean-checkout bootstrap
+(`--until build_batch_tasks`), the PBS submission template, and the
+`--forceall --dag` dry-run validation (462 `annotate_rdna` + 462 `map_and_qc`
+nodes). `config/snakemake.yaml` records the exact Snakemake binary (7.32.4)
+and module (`snakemake/6.15.1-gcc-10.2.1-y2jhxcw`).

@@ -21,11 +21,14 @@ Outputs (300 dpi PNG + vector PDF) in ``results/figures/``
 ``figA_assembly_qc``        stacked Complete/Truncated proportions per
                             acrocentric chromosome (+ unassigned) and Complete
                             recovery by ``assembly_method`` and ``phasing``
+                            (+ hifiasm-only trio/hic Fisher annotation)
 ``figB_cnv_distributions``  haploid, diploid and Complete-only copy number
-                            violins with inner boxplots (n + Kruskal-Wallis p)
+                            violins with inner boxplots (n + Kruskal-Wallis p,
+                            hifiasm-only and all-assigned sensitivity p)
 ``figC_intra_array_waterfall``  intra-array unit-class waterfall for all 568
                             Complete arrays + unit-length distribution around
-                            the 44,838 bp ``KY962518-ROT`` reference
+                            the 44,838 bp ``KY962518-ROT`` reference (+ the
+                            first-vs-interior ``next_start`` control test)
 ``dotplots/``               ``andro -p ref`` self-vs-reference dotplots for
                             2-3 hand-picked Complete arrays (tiny slices)
 
@@ -174,6 +177,40 @@ def stat_p(rows: list[dict[str, str]], analysis: str, test: str,
         return float(row.get("p_value", "nan"))
     except (TypeError, ValueError):
         return math.nan
+
+
+#: Every ``(analysis, test, trait)`` key consumed by a figure annotation.
+#: ``trait == ""`` means "first row with that analysis/test".  Kept in one
+#: place so ``--self-test`` and ``main`` can prove that ``stats_cnv.tsv`` /
+#: ``stats_sv.tsv`` satisfy every lookup (zero missing-key warnings).
+STAT_KEYS: tuple[tuple[str, str, str], ...] = (
+    ("qc_status_by_chromosome_assigned", "chi_square", ""),
+    ("qc_status_by_assembly_method", "chi_square", ""),
+    ("qc_status_by_phasing", "chi_square", ""),
+    ("qc_status_by_phasing_hifiasm_only", "fisher_exact", ""),
+    ("cnv_superpopulation", "kruskal_wallis", "haploid_total_cnv"),
+    ("cnv_superpopulation", "kruskal_wallis", "diploid_total_cnv"),
+    ("cnv_superpopulation_hifiasm_only", "kruskal_wallis",
+     "haploid_total_cnv"),
+    ("cnv_superpopulation_hifiasm_only", "kruskal_wallis",
+     "diploid_total_cnv"),
+    ("cnv_chromosome_complete_only", "kruskal_wallis", "complete_array_cnv"),
+    ("cnv_chromosome_all_assigned_sensitivity", "kruskal_wallis",
+     "array_cnv_all_assigned"),
+    ("shift_by_chromosome_assigned", "chi_square", ""),
+    ("shift_first_vs_interior_unit", "fisher_exact", ""),
+)
+
+
+def missing_stat_keys(stats_cnv: list[dict[str, str]],
+                     stats_sv: list[dict[str, str]]) -> list[str]:
+    """Return the figure lookup keys absent from the two Stage 4A tables."""
+    missing: list[str] = []
+    for analysis, test, trait in STAT_KEYS:
+        rows = stats_sv if analysis.startswith("shift_") else stats_cnv
+        if not lookup_stat(rows, analysis, test, trait):
+            missing.append(f"{analysis}/{test}/{trait or '*'}")
+    return missing
 
 
 def violin_with_box(ax: plt.Axes, groups: list[list[float]], labels: list[str],
@@ -352,9 +389,14 @@ def figure_a(arrays: list[dict[str, str]], stats_cnv: list[dict[str, str]],
                loc="upper right")
     method_p = stat_p(stats_cnv, "qc_status_by_assembly_method", "chi_square")
     phasing_p = stat_p(stats_cnv, "qc_status_by_phasing", "chi_square")
+    hifiasm_phasing_p = stat_p(stats_cnv,
+                               "qc_status_by_phasing_hifiasm_only",
+                               "fisher_exact")
     ax2.set_title("b  Complete-array recovery by assembly method and phasing\n"
                   f"method {p_label(method_p)}; phasing {p_label(phasing_p)} "
-                  "(chi-square, Wilson 95 % CI)", loc="left")
+                  "(chi-square, Wilson 95 % CI)\n"
+                  f"hifiasm-only trio vs hic: Fisher {p_label(hifiasm_phasing_p)}",
+                  loc="left")
     return save(fig, "figA_assembly_qc", out_dir)
 
 
@@ -399,8 +441,26 @@ def figure_b(arrays: list[dict[str, str]], cnv: list[dict[str, str]],
         if not math.isfinite(p_value):
             p_value = kruskal_p(groups)
         total_n = sum(len(values) for values in groups)
+        extra = ""
+        if analysis == "cnv_superpopulation":
+            h_row = lookup_stat(stats_cnv,
+                                "cnv_superpopulation_hifiasm_only",
+                                "kruskal_wallis", trait)
+            h_p = stat_p(stats_cnv, "cnv_superpopulation_hifiasm_only",
+                         "kruskal_wallis", trait)
+            extra = (f"\nhifiasm-only Kruskal-Wallis {p_label(h_p)} "
+                     f"(N = {_num(h_row.get('n_a'), 0)})")
+        elif analysis == "cnv_chromosome_complete_only":
+            s_row = lookup_stat(stats_cnv,
+                                "cnv_chromosome_all_assigned_sensitivity",
+                                "kruskal_wallis", "array_cnv_all_assigned")
+            s_p = stat_p(stats_cnv,
+                         "cnv_chromosome_all_assigned_sensitivity",
+                         "kruskal_wallis", "array_cnv_all_assigned")
+            extra = (f"\nall-assigned sensitivity Kruskal-Wallis "
+                     f"{p_label(s_p)} (N = {_num(s_row.get('n_a'), 0)})")
         ax.set_title(f"{title}\nKruskal-Wallis {p_label(p_value)} "
-                     f"(N = {total_n:,})", loc="left")
+                     f"(N = {total_n:,}){extra}", loc="left")
     return save(fig, "figB_cnv_distributions", out_dir)
 
 
@@ -456,11 +516,15 @@ def figure_c(units: list[dict[str, str]], arrays: list[dict[str, str]],
     n_shift = int((codes == UNIT_CLASSES.index("Length shift")).sum())
     n_inv = int((codes == UNIT_CLASSES.index("Inversion")).sum())
     shift_p = stat_p(stats_sv, "shift_by_chromosome_assigned", "chi_square")
+    position_p = stat_p(stats_sv, "shift_first_vs_interior_unit",
+                        "fisher_exact")
     ax1.set_title("a  Intra-array unit classes, Complete arrays\n"
                   f"{n_units_complete:,} units: {n_shift:,} length-shifted "
                   f"({100 * n_shift / max(n_units_complete, 1):.1f} %), "
                   f"{n_inv:,} inverted\nshift rate differs between assigned "
-                  f"chromosomes {p_label(shift_p)}", loc="left")
+                  f"chromosomes {p_label(shift_p)}\n"
+                  f"first vs interior unit (both next_start): Fisher "
+                  f"{p_label(position_p)}; last unit uses end-start", loc="left")
 
     # ---- panel 2: array span strip (shares the waterfall rows) ------------
     ranks = np.arange(len(spans)) + 0.5
@@ -780,6 +844,25 @@ def _self_test() -> int:
     lo, hi = wilson_ci(28, 62)
     check("wilson 28/62", (round(lo, 3), round(hi, 3)), (0.334, 0.575))
 
+    synthetic_cnv: list[dict[str, str]] = []
+    synthetic_sv: list[dict[str, str]] = []
+    for analysis, test, trait in STAT_KEYS:
+        row = {"analysis": analysis, "test": test, "trait": trait,
+               "p_value": "0.01", "n_a": "100", "effect": "1.0"}
+        (synthetic_sv if analysis.startswith("shift_")
+         else synthetic_cnv).append(row)
+    check("all figure lookup keys resolve",
+          missing_stat_keys(synthetic_cnv, synthetic_sv), [])
+    check("hifiasm-only diploid key",
+          stat_p(synthetic_cnv, "cnv_superpopulation_hifiasm_only",
+                 "kruskal_wallis", "diploid_total_cnv"), 0.01)
+    check("all-assigned sensitivity key",
+          stat_p(synthetic_cnv, "cnv_chromosome_all_assigned_sensitivity",
+                 "kruskal_wallis", "array_cnv_all_assigned"), 0.01)
+    check("first/interior key",
+          stat_p(synthetic_sv, "shift_first_vs_interior_unit",
+                 "fisher_exact"), 0.01)
+
     passed = sum(checks)
     print(f"  {passed}/{len(checks)} checks passed")
     return 0 if passed == len(checks) else 1
@@ -811,6 +894,13 @@ def main(argv: list[str] | None = None) -> int:
     if not stats_cnv:
         print(f"warning: {args.stats_cnv} missing -- run src.stats_profile first; "
               "p-value annotations will read 'p = n/a'", file=sys.stderr)
+    missing = missing_stat_keys(stats_cnv, stats_sv)
+    if missing:
+        print("warning: figure lookup keys missing from the Stage 4A tables: "
+              + ", ".join(missing), file=sys.stderr)
+    else:
+        print(f"all {len(STAT_KEYS)} figure lookup keys present in "
+              "stats_cnv.tsv / stats_sv.tsv")
     setup_style()
 
     written: list[Path] = []

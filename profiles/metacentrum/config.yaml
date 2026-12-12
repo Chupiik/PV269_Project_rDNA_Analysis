@@ -1,0 +1,31 @@
+# =============================================================================
+# profiles/metacentrum/config.yaml -- PBS Pro (MetaCentrum) submission profile
+#
+# Used by a human as:
+#   snakemake --profile profiles/metacentrum -n -p     # dry run (no qsub)
+#   snakemake --profile profiles/metacentrum           # real submission
+#
+# Snakemake fills {threads} and {resources.*} from the Snakefile; the template
+# is exactly the project's PBS sizing:
+#   qsub -l select=1:ncpus={threads}:mem={resources.mem_mb}mb:\
+#             scratch_local={resources.scratch_mb}mb \
+#        -l walltime={resources.walltime}
+#
+# Stage 1, parse_bed, merge_qc and Stage 4 are `localrules` in the Snakefile,
+# so only annotate_rdna (Stage 2) and map_and_qc (Stage 3) are ever submitted.
+# =============================================================================
+cluster: >-
+  qsub -V -cwd
+  -j oe
+  -o /storage/brno2/home/patrik-chupac/PV269/Project/logs
+  -l select=1:ncpus={threads}:mem={resources.mem_mb}mb:scratch_local={resources.scratch_mb}mb
+  -l walltime={resources.walltime}
+
+# Conservative concurrent-submission cap (Stage 3 is 24 GB/job; the historical
+# PBS arrays used %30 for Stage 2 and %20 for Stage 3).  Raise on the command
+# line with `--jobs N` if the queue allows it.
+jobs: 20
+local-cores: 1
+latency-wait: 60
+rerun-incomplete: true
+printshellcmds: true

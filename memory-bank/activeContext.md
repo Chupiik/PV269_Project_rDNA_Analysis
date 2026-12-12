@@ -1,6 +1,6 @@
 # Active Context — Where we are RIGHT NOW
 
-> Last updated: **2026-12-05** (Stage 3 `--merge` done — 0 failed tasks; **Stage 4 statistics + figures complete**: `stats_cnv.tsv`, `stats_sv.tsv`, `stage4_summary.txt`, Figures A/B/C (PNG+PDF) and the `andro -p ref` dotplots are on disk. Nothing is waiting for a cluster job.)
+> Last updated: **2026-12-12** (Stage 4 statistics **revised** — array-position artifact removed, hifiasm-stratified CNV tests, pseudoreplication-free SV rate tests, 45S/IGS decomposition, homologue/sex/sensitivity analyses; **Snakemake workflow added** (`Snakefile`, `config/snakemake.yaml`, `profiles/metacentrum/`) with a verified 0-job dry run. Nothing is waiting for a cluster job.)
 
 ## 1. Current state (one paragraph)
 **All four stages are finished.** Stage 2 produced **50,895 RDNA units** (50,829 `+` / 66 `-`) for
@@ -8,14 +8,18 @@
 tasks** into `results/tables/array_qc.tsv` (**13,523 tandem arrays: 568 `Complete` / 12,955
 `Truncated`**, 2,148 assigned to chr13/14/15/21/22 and 11,375 `acrocentric_unassigned`) and
 `results/tables/cnv_summary.tsv` (19,254 rows). **Stage 4A** (`src/stats_profile.py`) reuses those
-columns verbatim and writes `stats_cnv.tsv` (110 rows), `stats_sv.tsv` (55 rows) and a readable
+columns verbatim and writes `stats_cnv.tsv` (154 rows), `stats_sv.tsv` (125 rows) and a readable
 `stage4_summary.txt`; **Stage 4B** (`src/plot_figures.py`) draws Figures A/B/C (300 dpi PNG + vector
 PDF) plus three `andro -p ref` dotplots. Headline numbers: **110.2 mean haploid / 220.3 mean diploid
 copies** (median 109 / 215, range 5–259 / 15–445), **7.6 haploid Complete-only** (lower bound),
 **34.4 % of reliable units are length-shifted** (13,245 contractions < 43,838 bp, 4,281 expansions
 > 45,838 bp), **66 units in 11 arrays sit on the `-` strand and every one of those arrays is fully
-inverted**. Superpopulation copy number is **not** significantly different (haploid KW p = 0.094,
-diploid p = 0.288); array completeness **is** (hifiasm 4.0 % vs verkko 45.2 %, p = 3.2e-56).
+inverted**. Pooled superpopulation copy number is not significant (p = 0.094 / 0.288), but the
+**hifiasm-only** tests are (haploid p = 0.0014, diploid p = 0.028) — verkko's 10 collapsed
+haplotypes (8 in EUR) had masked it. The old "boundary enrichment" was a **length-estimator
+artifact**: `first_unit` and `interior_unit` both use `next_start` (23.6 % vs 23.6 %, Fisher OR 1.002,
+p = 0.945), while `last_unit` uses `end - start` (65.2 %) and is now reported separately. Homologue
+CNV is correlated (Spearman rho = 0.567, p = 4.4e-21); IGS carries **672.6×** the 45S variance.
 
 ### Stage 3 cohort totals (`results/tables/array_qc.tsv`, `cnv_summary.tsv`)
 | Quantity | Value |
@@ -51,8 +55,14 @@ diploid p = 0.288); array completeness **is** (hifiasm 4.0 % vs verkko 45.2 %, p
 | shift rate by superpopulation | AFR 28.9 % → SAS 40.3 %; chi2 p = 3.6e-91 (V = 0.09) |
 | shift rate by `phasing` | chi2 p = 6.4e-31 (trio lower than hic) |
 | inverted arrays vs QC status | 5/568 Complete vs 6/12,955 Truncated, Fisher **OR 19.2**, p = 4.8e-05 |
-| length shifts at array boundary (`unit_index` 0 / last) | 8,806/19,825 (44.4 %) vs 6,474/27,455 (23.6 %) interior, OR 2.59, p < 1e-300 |
-| mean \|Δ\| from canonical, boundary vs interior | MWU p < 1e-300, Cliff δ = 0.27 |
+| array position (3 separate groups) | first 2,342/9,917 (23.6 %), interior 6,474/27,455 (23.6 %), **last 6,464/9,908 (65.2 %, `end_minus_start` artifact)** |
+| first vs interior (same `next_start` estimator) | Fisher OR 1.002, p = 0.945; MWU on \|Δ\| Cliff δ = 0.007, p = 0.280 — **no boundary effect** |
+| hifiasm-only CNV by superpopulation | haploid KW p = 0.0014 (4/10 BH pairs), diploid p = 0.028 (AMR vs EUR q = 0.021) |
+| per-individual / per-haplotype shift rate by superpopulation | KW p = 1.4e-09 / 3.4e-14 (N = 231 / 462); Complete-arrays-only p = 2.7e-04 / 2.1e-05 |
+| 45S core vs IGS | median 13,354 vs 31,397 bp; SD 280.5 vs 7,274.7; Levene p < 1e-300, variance ratio **672.6×** |
+| homologue CNV (hap1 vs hap2) | Spearman ρ = 0.567 (N = 231), hifiasm-only ρ = 0.538 (N = 226); trio pat/mat Wilcoxon p = 0.163, hic hap1/hap2 p = 1.7e-04 |
+| biological sex (diploid CNV) | female n = 116 mean 224.6 vs male n = 115 mean 216.0; MWU p = 0.475 |
+| all-assigned-array sensitivity (N = 2,148) | KW p = 0.536 — per-chromosome array-size conclusion holds without the Complete filter |
 
 ### Stage 4B deliverables (`results/figures/`)
 | File | Content |
@@ -64,6 +74,17 @@ diploid p = 0.288); array completeness **is** (hifiasm 4.0 % vs verkko 45.2 %, p
 | `dotplots/figD2_length_shift.png` | `HG02392_hap2` chr14 `CM099895.1:2861592-3062490` (201 kb, 5/5 length-shifted) |
 | `dotplots/figD3_inversion.png` | `NA19159_hap2` chr14 `JBJXQM010000048.1:4901830-5392522` (491 kb, 11/11 inverted, sliced as **reverse complement**) |
 | `dotplots/dotplots.tsv` | provenance for the three dotplots (region, orientation, shown unit, panel count) |
+
+### Reproducible Snakemake workflow (`Snakefile`, `config/`, `profiles/`, `docs/`)
+| Item | Value |
+|---|---|
+| Snakemake binary (preferred) | `/storage/brno2/home/patrik-chupac/miniconda3/envs/verkko_env/bin/snakemake` (**7.32.4**, no install) |
+| Snakemake module (alternative) | `snakemake/6.15.1-gcc-10.2.1-y2jhxcw` (`module load snakemake`) |
+| DAG | `build_manifest` → `build_batch_tasks` (462 tags) → `annotate_rdna` (462) → `parse_bed` → `map_and_qc` (462) → `merge_qc` → `stats_profile` → `plot_figures`; optional `dotplots` |
+| Completion tokens | `results/bed/{tag}.done` and `results/qc/array_qc/{tag}.done` (both `ancient()`), so **0 heavy jobs** are re-queued |
+| Dry run verified | `snakemake -n --profile profiles/metacentrum` → **"Nothing to be done"**; `--forceall --dag` (dry-run only) shows 462 `annotate_rdna` + 462 `map_and_qc` nodes |
+| PBS profile | `qsub -l select=1:ncpus={threads}:mem={resources.mem_mb}mb:scratch_local={resources.scratch_mb}mb -l walltime={resources.walltime}`; Stage 1/3-merge/4 are `localrules` |
+| Clean-checkout bootstrap | `snakemake --until build_batch_tasks`, then re-run (tags are read at parse time) |
 
 ### Stage 2 measured totals (authoritative, unchanged)
 | Quantity | Value |
@@ -108,6 +129,11 @@ arrays the classification is meant to expose, not a bug.
 | D20 | p-values on figures are **looked up in `stats_cnv.tsv` / `stats_sv.tsv`**, never recomputed in the plot code | the figure and the table can never disagree; the plot script warns if the stats tables are missing |
 | D21 | `-` strand arrays are dot-plotted from a **reverse-complement slice** (`samtools faidx -i`) with the record header rewritten | `andro` reports rDNA only in the forward orientation (D3), so a forward slice of an inverted array yields **zero** panels |
 | D22 | Only **one published panel per exemplar array** (the unit with the largest \|Δ\|; all panels stay in `tmp/dotplots/panels/`) | Slide 6 needs 3 dotplots, not 19; `dotplots.tsv` records which unit each PNG shows |
+| D23 | Array-position analysis uses **three groups** (`first_unit`, `interior_unit`, `last_unit`), never a pooled "boundary" | first + interior share `next_start`; last uses `end - start`, whose 65.2 % shift rate is an estimator artifact (first vs interior OR 1.002, p = 0.945) |
+| D24 | Superpopulation SV inference uses **per-individual / per-haplotype shift rates**, not unit-level chi-square | units within a haplotype are pseudoreplicated; unit-level counts stay descriptive only, and Complete-arrays-only rates are reported alongside |
+| D25 | CNV superpopulation tests are **stratified to hifiasm** in addition to the pooled cohort | verkko's 10 haplotypes average 14.6 copies (bubble collapse) and 8/10 are EUR; hifiasm-only tests reveal the masked signal (haploid p = 0.0014) |
+| D26 | Snakemake reads the 462 tags **at parse time** from `batch_tasks.tsv` (two-step bootstrap) | Snakemake 6.15/7.32 on this cluster did not re-evaluate checkpoint-dependent input functions reliably; a `--until build_batch_tasks` bootstrap is explicit and robust |
+| D27 | Snakemake completion inputs are `ancient()` | the 462 Stage 2 + 462 Stage 3 jobs are already done; only missing markers trigger work, so a dry run schedules **0** heavy jobs |
 
 ## 3. Open questions / risks
 | # | Item | Impact | Mitigation |
@@ -122,8 +148,8 @@ arrays the classification is meant to expose, not a bug.
 | R8 | Only ~5 % of arrays are `Complete` in the first spike | could look like a broken classifier | verified: the 31 "empty" rows sit on 60–440 kb rDNA-only contigs; CHM13 landmark rows (chr14, 5 Mb q-arm) classify `Complete/chr14` in the fixture test |
 | R9 | A complete array that stops in the shared centromere cannot be named | CNV per chromosome undercounts | reported as `acrocentric_unassigned` in every scope, so `diploid` totals stay correct |
 | R10 | Only 568/13,523 arrays (4.2 %) are `Complete`, and **verkko is only n = 62** | Complete-only CNV (7.6 per haploid) is a **lower bound**, and the 45 % verkko rate has a wide Wilson CI (33–58 %) | every Complete-only row is labelled `Complete arrays only` in `notes`; the summary states the lower-bound caveat explicitly |
-| R11 | QC tests treat **one array as one observation** (568 arrays in 462 haplotypes) | p-values describe assembly/array structure, not population genetics | superpopulation tests use whole-haplotype / whole-individual values (the independent units); the caveat is printed in `stage4_summary.txt` |
-| R12 | Boundary "enrichment" of length shifts | edge lengths come from different estimators (`next_start` for the first unit, `end-start` for the last) | reported (OR 2.59) **with** the methodological caveat in `stats_sv.tsv` notes and in the summary |
+| R11 | QC tests treat **one array as one observation** (568 arrays in 462 haplotypes) | p-values describe assembly/array structure, not population genetics | superpopulation CNV tests use whole-haplotype / whole-individual values; SV shift tests now use per-individual / per-haplotype rates, and the unit-level superpopulation chi-square was removed (descriptive counts only) |
+| R12 | Array-edge length-shift artifact | `last_unit` uses `end - start` and shows 65.2 % shifted, while `first_unit`/`interior_unit` share `next_start` (23.6 %/23.6 %) | **fixed**: three separate position groups; first vs interior Fisher OR 1.002, p = 0.945; the `end_minus_start` caveat is printed in `stats_sv.tsv` and `stage4_summary.txt` |
 | R13 | Inversions are extremely sparse (66 units / 11 arrays) | chi-square cells fall below 5 expected counts | Fisher exact used for the 2×2 (OR 19.2), per-chromosome result flagged `expect_small_cells` |
 
 ## 4. Immediate next steps (ordered)
@@ -131,12 +157,14 @@ arrays the classification is meant to expose, not a bug.
    presentation (Figure A = left, Figure B = middle, Figure C = right, one dotplot as inset).
 2. **[optional]** `python3 -m src.stats_profile --self-test` and
    `python3 -m src.plot_figures --self-test` are the regression gates for any later edit
-   (18/18 and 14/14 checks currently).
-3. **[optional]** If a sharper CNV estimate is wanted: relax `Complete` to "array flanked on the
+   (36/36 and 18/18 checks currently).
+3. **[optional]** Re-run the Snakemake dry run after any pipeline change:
+   `snakemake -n --profile profiles/metacentrum` must stay at **0 jobs**.
+4. **[optional]** If a sharper CNV estimate is wanted: relax `Complete` to "array flanked on the
    q-arm side only" and re-run Stage 3 (`--merge`) — but that changes D12, so decide explicitly.
-4. **[optional]** Resolve the 11,375 `acrocentric_unassigned` arrays by mapping arrays (not
+5. **[optional]** Resolve the 11,375 `acrocentric_unassigned` arrays by mapping arrays (not
    contigs) to CHM13 p-arm haplotypes; would turn CNV-per-chromosome into a real estimate.
-5. **No cluster job is needed** for anything currently planned.
+6. **No cluster job is needed** for anything currently planned.
 
 ## 5. Scratchpad — exact commands to copy/paste
 ```bash
@@ -167,14 +195,24 @@ python3 -m src.qc_and_assign --tag HG00097_hap1 --paf <tag>.paf --dry-run   # si
 qsub scripts/03_map_and_qc.pbs
 
 # --- Stage 4 (all local, no cluster) ---------------------------------------
-python3 -m src.stats_profile --self-test   # 18/18 logic checks
+python3 -m src.stats_profile --self-test   # 36/36 logic checks
 python3 -m src.stats_profile               # -> stats_cnv.tsv, stats_sv.tsv, stage4_summary.txt
-python3 -m src.plot_figures --self-test    # 14/14 logic checks
+python3 -m src.plot_figures --self-test    # 18/18 logic checks (incl. all 12 stat keys)
 python3 -m src.plot_figures                # -> figures A/B/C (png+pdf) + dotplots (~3 min)
-python3 -m src.plot_figures --skip-dotplots # figures only (~20 s)
+python3 -m src.plot_figures --skip-dotplots # figures only (~8 s)
 python3 -m src.plot_figures --only-dotplots # dotplots only
 less results/tables/stage4_summary.txt     # the readable report
 ls results/figures results/figures/dotplots
+
+# --- Snakemake (human; agent only ever uses -n / --dag) ---------------------
+SMK=/storage/brno2/home/patrik-chupac/miniconda3/envs/verkko_env/bin/snakemake
+$SMK -n -p --profile profiles/metacentrum  # dry run: 0 jobs
+$SMK --profile profiles/metacentrum        # submits only missing jobs via qsub
+$SMK --profile profiles/metacentrum --until build_batch_tasks  # clean bootstrap
+$SMK --profile profiles/metacentrum dotplots                   # optional
+$SMK --forceall --profile profiles/metacentrum --dag > tmp/full_dag.dot  # DAG check only
+grep -c 'label = "annotate_rdna' tmp/full_dag.dot   # 462
+grep -c 'label = "map_and_qc' tmp/full_dag.dot     # 462
 
 # --- diagnostics ------------------------------------------------------------
 bash scripts/diagnostics/probe_env.sh
