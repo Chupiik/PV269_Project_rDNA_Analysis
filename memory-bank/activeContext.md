@@ -1,6 +1,6 @@
 # Active Context — Where we are RIGHT NOW
 
-> Last updated: **2026-12-12** (Stage 4 statistics **revised** — array-position artifact removed, hifiasm-stratified CNV tests, pseudoreplication-free SV rate tests, 45S/IGS decomposition, homologue/sex/sensitivity analyses; **Snakemake workflow added** (`Snakefile`, `config/snakemake.yaml`, `profiles/metacentrum/`) with a verified 0-job dry run. Nothing is waiting for a cluster job.)
+> Last updated: **2026-12-12** (Stage 4 statistics **revised** — array-position artifact removed, hifiasm-stratified CNV tests, pseudoreplication-free SV rate tests, 45S/IGS decomposition, homologue/sex/sensitivity analyses; **Snakemake workflow added** (`Snakefile`, `config/snakemake.yaml`, `profiles/metacentrum/`) with a verified 0-job dry run; **portability fix**: all workflow paths now anchor at `workflow.basedir`, verified from a fresh `/tmp` clone. Nothing is waiting for a cluster job.)
 
 ## 1. Current state (one paragraph)
 **All four stages are finished.** Stage 2 produced **50,895 RDNA units** (50,829 `+` / 66 `-`) for
@@ -85,6 +85,7 @@ CNV is correlated (Spearman rho = 0.567, p = 4.4e-21); IGS carries **672.6×** t
 | Dry run verified | `snakemake -n --profile profiles/metacentrum` → **"Nothing to be done"**; `--forceall --dag` (dry-run only) shows 462 `annotate_rdna` + 462 `map_and_qc` nodes |
 | PBS profile | `qsub -l select=1:ncpus={threads}:mem={resources.mem_mb}mb:scratch_local={resources.scratch_mb}mb -l walltime={resources.walltime}`; Stage 1/3-merge/4 are `localrules` |
 | Clean-checkout bootstrap | `snakemake --until build_batch_tasks`, then re-run (tags are read at parse time) |
+| Portable paths | `PROJECT = Path(workflow.basedir).resolve()`; no `project_root` override; profile uses `-o {PROJECT}/logs`; a `/tmp` clone dry run schedules only clone-local targets (0 references to the original checkout) |
 
 ### Stage 2 measured totals (authoritative, unchanged)
 | Quantity | Value |
@@ -134,6 +135,7 @@ arrays the classification is meant to expose, not a bug.
 | D25 | CNV superpopulation tests are **stratified to hifiasm** in addition to the pooled cohort | verkko's 10 haplotypes average 14.6 copies (bubble collapse) and 8/10 are EUR; hifiasm-only tests reveal the masked signal (haploid p = 0.0014) |
 | D26 | Snakemake reads the 462 tags **at parse time** from `batch_tasks.tsv` (two-step bootstrap) | Snakemake 6.15/7.32 on this cluster did not re-evaluate checkpoint-dependent input functions reliably; a `--until build_batch_tasks` bootstrap is explicit and robust |
 | D27 | Snakemake completion inputs are `ancient()` | the 462 Stage 2 + 462 Stage 3 jobs are already done; only missing markers trigger work, so a dry run schedules **0** heavy jobs |
+| D28 | Snakemake paths are anchored at `workflow.basedir`, never a hard-coded `project_root` | a fresh `git clone` writes to its own `results/`/`logs/`; the PBS profile uses `-o {PROJECT}/logs`; external read-only data and tool installs remain absolute |
 
 ## 3. Open questions / risks
 | # | Item | Impact | Mitigation |

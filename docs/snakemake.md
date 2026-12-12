@@ -17,11 +17,19 @@ If neither exists, create a **Project-local** environment (never install into
 `base`, `pv269` or `verkko_env`):
 
 ```bash
-cd /storage/brno2/home/patrik-chupac/PV269/Project
+cd /path/to/Project          # the directory containing Snakefile (any clone)
 python3 -m venv .envs/snakemake
 .envs/snakemake/bin/pip install 'snakemake==7.32.4'
 # then use .envs/snakemake/bin/snakemake in the commands below
 ```
+
+**Portability:** the Snakefile anchors every workflow path at
+`workflow.basedir` (the directory containing the `Snakefile` being executed),
+not at the author's checkout.  Clone the repository anywhere and run the
+commands below from that clone's top level; `results/`, `logs/` and `tmp/` are
+resolved inside the clone.  Only external tool installations and the shared
+read-only data directory (`/storage/brno2/home/patrik-chupac/diploma/data`)
+remain absolute.
 
 The exact binary/module paths are also recorded in `config/snakemake.yaml`
 under `snakemake:`.
@@ -52,7 +60,7 @@ walltime/memory limits from `config/snakemake.yaml`.
 ## 3. Commands (human)
 
 ```bash
-cd /storage/brno2/home/patrik-chupac/PV269/Project
+cd /path/to/Project          # the directory containing Snakefile (any clone)
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 SMK=/storage/brno2/home/patrik-chupac/miniconda3/envs/verkko_env/bin/snakemake
 
@@ -105,21 +113,44 @@ grep -c 'label = "plot_figures'  tmp/full_dag.dot  # 1
 Verified on 2026-12-12: the normal dry run schedules **0 jobs** and the full
 DAG contains **462 `annotate_rdna` + 462 `map_and_qc`** nodes.
 
+Fresh-clone portability check (safe: `-n` only; a clone has no `results/`):
+
+```bash
+git clone /path/to/Project /tmp/Project-clone
+cd /tmp/Project-clone
+SMK=/storage/brno2/home/patrik-chupac/miniconda3/envs/verkko_env/bin/snakemake
+$SMK -n -p --profile profiles/metacentrum > /tmp/clone_dryrun.txt 2>&1
+
+# Must print nothing: no target may point back at the original checkout.
+grep '/storage/brno2/home/patrik-chupac/PV269/Project/results' /tmp/clone_dryrun.txt
+# Must show only /tmp/Project-clone/results/... targets.
+grep -o '/tmp/Project-clone/results[^ ,]*' /tmp/clone_dryrun.txt | sort -u
+```
+
+Because the clone has no `results/qc/batch_tasks.tsv`, `TAGS` is empty at parse
+time and the dry run schedules only the 7 local jobs (`build_manifest`,
+`build_batch_tasks`, `parse_bed`, `merge_qc`, `stats_profile`, `plot_figures`,
+`all`).  After the documented `--until build_batch_tasks` bootstrap, re-running
+Snakemake expands the 462 per-tag jobs, all under the clone's `results/`.
+
 ## 6. PBS profile
 
 `profiles/metacentrum/config.yaml` submits non-local rules with:
 
 ```bash
 qsub -V -cwd -j oe \
-  -o /storage/brno2/home/patrik-chupac/PV269/Project/logs \
+  -o {PROJECT}/logs \
   -l select=1:ncpus={threads}:mem={resources.mem_mb}mb:scratch_local={resources.scratch_mb}mb \
   -l walltime={resources.walltime}
 ```
 
-Resources come from `config/snakemake.yaml` (Stage 2: 2 CPU / 8 GB / 8 GB
-scratch / 2 h; Stage 3: 4 CPU / 24 GB / 10 GB scratch / 2 h).  `jobs: 20` is
-a conservative submission cap; override with `--jobs N`.  Stage 1,
-`parse_bed`, `merge_qc` and both Stage 4 rules are `localrules`.
+`{PROJECT}` is the Snakefile global `Path(workflow.basedir).resolve()`, so the
+PBS catch-all log is written to the current checkout's `logs/` (a clone never
+writes into the original workspace).  Resources come from
+`config/snakemake.yaml` (Stage 2: 2 CPU / 8 GB / 8 GB scratch / 2 h; Stage 3:
+4 CPU / 24 GB / 10 GB scratch / 2 h).  `jobs: 20` is a conservative submission
+cap; override with `--jobs N`.  Stage 1, `parse_bed`, `merge_qc` and both
+Stage 4 rules are `localrules`.
 
 Per-rule logs land in `logs/snakemake/` (`annotate_rdna/<tag>.log`,
 `map_and_qc/<tag>.log`, `stats_profile.log`, `plot_figures.log`, ...).

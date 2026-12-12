@@ -2,14 +2,14 @@
 
 > Last updated: 2026-12-12 (Stage 4 revised + Snakemake workflow; see docs/snakemake.md)
 
-## 1. Directory layout (workspace = `/storage/brno2/home/patrik-chupac/PV269/Project`)
+## 1. Directory layout (workspace = the checkout containing `Snakefile`; on MetaCentrum `/storage/brno2/home/patrik-chupac/PV269/Project`)
 
 ```
 Project/
 ├── .clineignore            # keeps sequences/alignments/results out of LLM context
 ├── .envs/andro/            # Project-local venv holding `andro==0.3` (NOT on cluster PATH)
 ├── Snakefile               # 4-stage Snakemake DAG (462 tags from batch_tasks.tsv)
-├── config/snakemake.yaml   # absolute paths, Snakemake binary/module, per-rule resources
+├── config/snakemake.yaml   # basedir-relative inputs, Snakemake binary/module, resources
 ├── profiles/metacentrum/   # PBS Pro submission profile (qsub template)
 ├── docs/snakemake.md       # DAG, bootstrap, dry-run / --dag verification
 ├── memory-bank/            # projectbrief · systemPatterns · techContext · activeContext · progress
@@ -71,6 +71,16 @@ their completion inputs in `ancient()`, so a normal dry run schedules **0 jobs**
 DAG is validated with `snakemake --forceall --dag` (462 `annotate_rdna` + 462
 `map_and_qc`). Only `annotate_rdna` and `map_and_qc` are cluster rules; everything else is a
 `localrule`. See `docs/snakemake.md`.
+
+**Portable checkout root (2026-12-12):** `PROJECT = Path(workflow.basedir).resolve()`
+is the single anchor for every result/log/input path; `config/snakemake.yaml`
+has no `project_root` override and the PBS profile uses `-o {PROJECT}/logs`.
+A fresh `git clone` therefore writes only inside its own `results/`/`logs/`
+(verified with a `/tmp` clone dry run: 0 references to the original checkout).
+`src/config.py` already derives `PROJECT_DIR` from `__file__`; only the shared
+read-only data (`diploma/data`) and external tool installations stay absolute.
+The two Snakemake-invoked PBS scripts resolve `PROJECT` from `$PROJECT` →
+`$PBS_O_WORKDIR` → their own location instead of a hard-coded checkout.
 
 ## 3. Design patterns & conventions
 

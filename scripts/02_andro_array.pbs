@@ -40,7 +40,7 @@
 #   src/coords.py Rule 4. It is NOT a failure.
 #
 # SUBMIT (the human runs qsub; the agent never does):
-#   cd /storage/brno2/home/patrik-chupac/PV269/Project
+#   cd /path/to/Project                               # any checkout
 #   python3 -m src.build_batch_tasks                  # refresh the task table
 #   qsub scripts/02_andro_array.pbs                   # uses #PBS -J 1-462%30
 #   qsub -J 1-462%60 scripts/02_andro_array.pbs       # command line overrides
@@ -70,14 +70,23 @@ set -euo pipefail
 
 # ---------------------------------------------------------------------------
 # 0. Project + toolchain
-#    Under PBS the script may run from the pbs_mom spool directory, so $0 is not
-#    a reliable anchor; the absolute path below is the project's convention
-#    (same as 01_pilot_andro.pbs) with a $0-based fallback for local runs.
+#    Resolve the checkout without a hard-coded author path, in this order:
+#      $PROJECT (explicit override) -> $PBS_O_WORKDIR (manual qsub) ->
+#      this script's own directory (local runs and Snakemake's
+#      `cd <workflow.basedir> && bash scripts/...`).
+#    Under PBS the script itself may be copied to the pbs_mom spool directory,
+#    so $0 alone is not a reliable anchor; PBS_O_WORKDIR is.
 # ---------------------------------------------------------------------------
-PROJECT="${PROJECT:-/storage/brno2/home/patrik-chupac/PV269/Project}"
+if [ -z "${PROJECT:-}" ]; then
+    if [ -n "${PBS_O_WORKDIR:-}" ] && [ -r "$PBS_O_WORKDIR/scripts/lib/rdna_tools.sh" ]; then
+        PROJECT="$PBS_O_WORKDIR"
+    else
+        PROJECT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    fi
+fi
 RDNA_LIB="$PROJECT/scripts/lib/rdna_tools.sh"
 if [ ! -r "$RDNA_LIB" ]; then
-    RDNA_LIB="$(cd "$(dirname "$0")" && pwd)/lib/rdna_tools.sh"
+    RDNA_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/rdna_tools.sh"
 fi
 [ -r "$RDNA_LIB" ] || { echo "ERROR: cannot read $RDNA_LIB" >&2; exit 2; }
 # shellcheck source=lib/rdna_tools.sh

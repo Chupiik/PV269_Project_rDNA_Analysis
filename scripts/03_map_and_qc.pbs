@@ -44,7 +44,7 @@
 #       python3 -m src.qc_and_assign --merge
 #
 # SUBMIT (the human runs qsub; the agent never does):
-#   cd /storage/brno2/home/patrik-chupac/PV269/Project
+#   cd /path/to/Project                           # any checkout
 #   python3 -m src.parse_bed                      # MUST exist before Stage 3
 #   qsub scripts/03_map_and_qc.pbs                # uses #PBS -J 1-462%20
 #   qsub -J 1-50%10 scripts/03_map_and_qc.pbs     # chunked
@@ -79,11 +79,21 @@ set -euo pipefail
 
 # ---------------------------------------------------------------------------
 # 0. Project + toolchain (same contract as 02_andro_array.pbs)
+#    Resolve the checkout without a hard-coded author path, in this order:
+#      $PROJECT (explicit override) -> $PBS_O_WORKDIR (manual qsub) ->
+#      this script's own directory (local runs and Snakemake's
+#      `cd <workflow.basedir> && bash scripts/...`).
 # ---------------------------------------------------------------------------
-PROJECT="${PROJECT:-/storage/brno2/home/patrik-chupac/PV269/Project}"
+if [ -z "${PROJECT:-}" ]; then
+    if [ -n "${PBS_O_WORKDIR:-}" ] && [ -r "$PBS_O_WORKDIR/scripts/lib/rdna_tools.sh" ]; then
+        PROJECT="$PBS_O_WORKDIR"
+    else
+        PROJECT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    fi
+fi
 RDNA_LIB="$PROJECT/scripts/lib/rdna_tools.sh"
 if [ ! -r "$RDNA_LIB" ]; then
-    RDNA_LIB="$(cd "$(dirname "$0")" && pwd)/lib/rdna_tools.sh"
+    RDNA_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/rdna_tools.sh"
 fi
 [ -r "$RDNA_LIB" ] || { echo "ERROR: cannot read $RDNA_LIB" >&2; exit 2; }
 # shellcheck source=lib/rdna_tools.sh

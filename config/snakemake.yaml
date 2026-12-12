@@ -2,12 +2,14 @@
 # config/snakemake.yaml -- paths, tool locations and per-rule resources for the
 # reproducible 4-stage 45S rDNA workflow (Snakefile + profiles/metacentrum/).
 #
-# All paths are absolute and anchored at the Project workspace, as required by
-# the project rules.  The heavy rules target the *existing* completion markers
-# (results/bed/<tag>.done and results/qc/array_qc/<tag>.done), so a dry run on
-# the current workspace must schedule 0 Stage 2 / Stage 3 jobs.
+# Workflow paths are RELATIVE to workflow.basedir (the directory containing the
+# Snakefile), which the Snakefile resolves to an absolute PROJECT root.  A fresh
+# clone therefore writes into its own results/ and logs/ without edits here.
+# Only external tool installations and the shared READ-ONLY data directory are
+# absolute (see src/config.py).  The heavy rules target the *existing*
+# completion markers (results/bed/<tag>.done and results/qc/array_qc/<tag>.done),
+# so a dry run on the finished workspace schedules 0 Stage 2 / Stage 3 jobs.
 # =============================================================================
-project_root: "/storage/brno2/home/patrik-chupac/PV269/Project"
 
 # ---- Snakemake itself (checked on skirit, 2026-12-12) -----------------------
 # Preferred: the existing Snakemake 7.32.4 in the user's verkko_env (no install,

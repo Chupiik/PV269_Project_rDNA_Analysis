@@ -16,7 +16,7 @@ Semestral project (PV269): copy-number, structural heterogeneity and ancestry st
 ## Quickstart
 
 ```bash
-cd /storage/brno2/home/patrik-chupac/PV269/Project
+cd /path/to/Project   # the directory containing Snakefile (any clone)
 
 # 1. Python on this cluster must be single-threaded BLAS, otherwise numpy dies
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
@@ -65,7 +65,9 @@ number is underestimated and `+`/`-` inversion frequencies cannot be computed.
 The full 4-stage pipeline is wrapped in `Snakefile` + `config/snakemake.yaml` +
 `profiles/metacentrum/config.yaml` (PBS Pro). It targets the existing
 completion markers, so the 462 finished Stage 2 and 462 Stage 3 jobs are not
-re-queued.
+re-queued. All workflow paths are anchored at `workflow.basedir` (the
+directory containing the `Snakefile`), so a fresh clone writes to its own
+`results/` and `logs/` without any path edits.
 
 ```bash
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1

@@ -13,11 +13,16 @@
 #
 # Stage 1, parse_bed, merge_qc and Stage 4 are `localrules` in the Snakefile,
 # so only annotate_rdna (Stage 2) and map_and_qc (Stage 3) are ever submitted.
+#
+# {PROJECT} is the Snakefile global (workflow.basedir, i.e. the directory of the
+# Snakefile being executed).  It is expanded by Snakemake when formatting the
+# cluster command, so PBS stdout/stderr lands in the *current checkout's* logs/
+# even when this profile is used from a fresh clone.
 # =============================================================================
 cluster: >-
   qsub -V -cwd
   -j oe
-  -o /storage/brno2/home/patrik-chupac/PV269/Project/logs
+  -o {PROJECT}/logs
   -l select=1:ncpus={threads}:mem={resources.mem_mb}mb:scratch_local={resources.scratch_mb}mb
   -l walltime={resources.walltime}
 

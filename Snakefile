@@ -20,12 +20,16 @@
 # their completion inputs are wrapped in ancient().  Snakemake therefore never
 # invalidates the 462 finished Stage 2 / Stage 3 jobs because of mtimes.
 #
-# Usage (human; the agent never submits jobs):
+# Usage (human; the agent never submits jobs), from any checkout location:
 #   export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 #   SMK=/storage/brno2/home/patrik-chupac/miniconda3/envs/verkko_env/bin/snakemake
 #   $SMK -n -p --profile profiles/metacentrum          # dry run: expect 0 jobs
 #   $SMK --profile profiles/metacentrum                # submits via qsub
 #   $SMK --profile profiles/metacentrum dotplots       # optional dotplots
+#
+# PORTABILITY: every result/log/input path is anchored at workflow.basedir
+# (the directory containing this Snakefile), never at the author's checkout.
+# A fresh `git clone` therefore writes to its own results/ and logs/.
 # =============================================================================
 
 from pathlib import Path
@@ -33,7 +37,9 @@ import csv
 
 configfile: "config/snakemake.yaml"
 
-PROJECT = Path(config.get("project_root", workflow.basedir))
+#: Absolute root of *this* checkout.  `workflow.basedir` is the directory of
+#: the Snakefile Snakemake is executing, so clones need no path edits.
+PROJECT = Path(workflow.basedir).resolve()
 PYTHON = config.get("python_bin", "python3")
 
 
@@ -278,5 +284,4 @@ rule dotplots:
     shell:
         "mkdir -p {PROJECT}/logs/snakemake && cd {PROJECT} && "
         "export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 && "
-        "{PYTHON} -m src.plot_figures --only-dotplots > {log} 2>&1"
         "{PYTHON} -m src.plot_figures --only-dotplots > {log} 2>&1"

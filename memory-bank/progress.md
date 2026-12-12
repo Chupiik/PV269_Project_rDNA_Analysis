@@ -324,3 +324,21 @@ appends `/rc` and `andro` turns that into a directory path
    CNV result and the corrected boundary analysis).
 2. Optional: run `snakemake --profile profiles/metacentrum` (human) only if a marker is deleted.
 3. Optional: resolve `acrocentric_unassigned` arrays or relax the `Complete` definition (D12).
+---
+
+## 2026-12-12 — Session 7: Snakemake portability fix (fresh-clone safe)
+
+### ✅ Delivered
+| # | Item | Evidence |
+|---|---|---|
+| 1 | `Snakefile` anchors every workflow path at `PROJECT = Path(workflow.basedir).resolve()`; removed the `project_root` override from `config/snakemake.yaml` | `Snakefile`, `config/snakemake.yaml` |
+| 2 | PBS profile writes its catch-all log to `{PROJECT}/logs` instead of the author's checkout | `profiles/metacentrum/config.yaml` |
+| 3 | `scripts/02_andro_array.pbs` and `scripts/03_map_and_qc.pbs` resolve `PROJECT` from `$PROJECT` → `$PBS_O_WORKDIR` → script location (no hard-coded checkout) | `bash -n` clean on both + `scripts/lib/rdna_tools.sh` |
+| 4 | Docs/README/memory bank document the basedir-relative convention and the clone check | `docs/snakemake.md`, `README.md`, `systemPatterns.md`, `activeContext.md` D28 |
+| 5 | Removed a duplicated `plot_figures --only-dotplots` shell line in the `dotplots` rule | `Snakefile` |
+
+### 🧪 Verification (safe: dry-run only, no qsub, `Project/results/` untouched)
+- In `Project/`: `snakemake -n --profile profiles/metacentrum` → **"Nothing to be done"** (0 jobs).
+- Fresh `git clone` into `/tmp/pv269-clone-test` (no `results/`): `snakemake -n -p --profile profiles/metacentrum` schedules the 7 local jobs (`build_manifest`, `build_batch_tasks`, `parse_bed`, `merge_qc`, `stats_profile`, `plot_figures`, `all`), every target under `/tmp/pv269-clone-test/results/`; `grep -c '/storage/brno2/home/patrik-chupac/PV269/Project/results'` = **0**.
+- `src/config.py` imported from the clone resolves `PROJECT_DIR`/`RESULTS_DIR`/`BED_DIR`/`QC_DIR` inside the clone while `DATA_DIR` stays `/storage/brno2/home/patrik-chupac/diploma/data` (shared read-only input).
+- `{PROJECT}` cluster-placeholder expansion verified with a throwaway `--cluster 'echo {PROJECT}'` workflow in `/tmp` (no real submission).
