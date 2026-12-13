@@ -22,9 +22,11 @@ Outputs (300 dpi PNG + vector PDF) in ``results/figures/``
                             acrocentric chromosome (+ unassigned) and Complete
                             recovery by ``assembly_method`` and ``phasing``
                             (+ hifiasm-only trio/hic Fisher annotation)
-``figB_cnv_distributions``  haploid, diploid and Complete-only copy number
-                            violins with inner boxplots (n + Kruskal-Wallis p,
-                            hifiasm-only and all-assigned sensitivity p)
+``figB_cnv_distributions``  hifiasm-only haploid/diploid superpopulation
+                            violins (N = 450 assigned haplotypes / 225
+                            individuals; HG005's 2 unassigned haplotypes noted)
+                            and all-assembler Complete-array copy number by
+                            chromosome, with inner boxplots and Kruskal-Wallis p
 ``figC_intra_array_waterfall``  intra-array unit-class waterfall for all 568
                             Complete arrays + unit-length distribution around
                             the 44,838 bp ``KY962518-ROT`` reference (+ the
@@ -190,10 +192,6 @@ STAT_KEYS: tuple[tuple[str, str, str], ...] = (
     ("qc_status_by_phasing_hifiasm_only", "fisher_exact", ""),
     ("cnv_superpopulation", "kruskal_wallis", "haploid_total_cnv"),
     ("cnv_superpopulation", "kruskal_wallis", "diploid_total_cnv"),
-    ("cnv_superpopulation_hifiasm_only", "kruskal_wallis",
-     "haploid_total_cnv"),
-    ("cnv_superpopulation_hifiasm_only", "kruskal_wallis",
-     "diploid_total_cnv"),
     ("cnv_chromosome_complete_only", "kruskal_wallis", "complete_array_cnv"),
     ("cnv_chromosome_all_assigned_sensitivity", "kruskal_wallis",
      "array_cnv_all_assigned"),
@@ -350,8 +348,9 @@ def figure_a(arrays: list[dict[str, str]], stats_cnv: list[dict[str, str]],
     ax1.set_yticks(np.arange(0, 1.01, 0.25))
     chi = lookup_stat(stats_cnv, "qc_status_by_chromosome_assigned", "chi_square")
     ax1.set_title("a  Complete (blue) vs Truncated (grey) arrays per chromosome\n"
-                  f"{p_label(chi.get('p_value', 'nan'))} between assigned "
-                  f"chromosomes (chi-square, Cramer's V = {_num(chi.get('effect'), 2)})",
+                  f"all assemblers; {p_label(chi.get('p_value', 'nan'))} between "
+                  f"assigned chromosomes (chi-square, Cramer's V = "
+                  f"{_num(chi.get('effect'), 2)})",
                   loc="left")
 
     # ---- panel 2: recovery by assembly_method / phasing -------------------
@@ -384,17 +383,19 @@ def figure_a(arrays: list[dict[str, str]], stats_cnv: list[dict[str, str]],
     ax2.set_ylabel("Complete arrays (%)")
     top = max([v + h for v, h in zip(values, highs)] or [1.0])
     ax2.set_ylim(0, top * 1.32)
-    ax2.legend(handles=[Patch(facecolor=CLASS_COLORS["Canonical"], label="assembly_method"),
-                        Patch(facecolor=CLASS_COLORS["Length shift"], label="phasing")],
-               loc="upper right")
+    ax2.legend(handles=[Patch(facecolor=CLASS_COLORS["Canonical"],
+                              label="Assembly method"),
+                        Patch(facecolor=CLASS_COLORS["Length shift"],
+                              label="Phasing")],
+               title="Factor", loc="upper right")
     method_p = stat_p(stats_cnv, "qc_status_by_assembly_method", "chi_square")
     phasing_p = stat_p(stats_cnv, "qc_status_by_phasing", "chi_square")
     hifiasm_phasing_p = stat_p(stats_cnv,
                                "qc_status_by_phasing_hifiasm_only",
                                "fisher_exact")
     ax2.set_title("b  Complete-array recovery by assembly method and phasing\n"
-                  f"method {p_label(method_p)}; phasing {p_label(phasing_p)} "
-                  "(chi-square, Wilson 95 % CI)\n"
+                  f"all arrays (verkko retained): method {p_label(method_p)}; "
+                  f"phasing {p_label(phasing_p)} (chi-square, Wilson 95 % CI)\n"
                   f"hifiasm-only trio vs hic: Fisher {p_label(hifiasm_phasing_p)}",
                   loc="left")
     return save(fig, "figA_assembly_qc", out_dir)
@@ -414,53 +415,61 @@ def figure_b(arrays: list[dict[str, str]], cnv: list[dict[str, str]],
              out_dir: Path = FIG_DIR) -> list[Path]:
     """Multi-panel violins: haploid, diploid and Complete-only copy number."""
     haplo = [row for row in cnv if row["scope"] == "haplotype"]
-    diplo = diploid_totals(haplo)
+    # Superpopulation panels are hifiasm-only.  The 10 verkko haplotypes stay
+    # in panel c (chromosome-level) and in the cohort totals, but 8/10 are EUR
+    # with almost no unplaced contigs, so pooling them would bias EUR CNV.
+    haplo_hif = [row for row in haplo if row["assembly_method"] == "hifiasm"]
+    diplo_hif = diploid_totals(haplo_hif)
     complete = [row for row in arrays
                 if row["status"] == "Complete" and row["chr"] in ACRO]
     fig, axes = plt.subplots(1, 3, figsize=(11.0, 3.9), layout="constrained")
 
     panels = (
-        (axes[0], superpop_values(haplo, "n_units"), list(SUPERPOPS),
+        (axes[0], superpop_values(haplo_hif, "n_units"), list(SUPERPOPS),
          [SUPERPOP_COLORS[p] for p in SUPERPOPS], "rDNA copy number per haplotype",
-         "a  Haploid total copy number", "cnv_superpopulation", "haploid_total_cnv"),
-        (axes[1], superpop_values(diplo, "n_units"), list(SUPERPOPS),
+         "a  Haploid total copy number (hifiasm-only)",
+         "cnv_superpopulation", "haploid_total_cnv",
+         len(haplo_hif), "haplotypes"),
+        (axes[1], superpop_values(diplo_hif, "n_units"), list(SUPERPOPS),
          [SUPERPOP_COLORS[p] for p in SUPERPOPS],
          "rDNA copy number per diploid individual",
-         "b  Diploid total copy number", "cnv_superpopulation",
-         "diploid_total_cnv"),
+         "b  Diploid total copy number (hifiasm-only)",
+         "cnv_superpopulation", "diploid_total_cnv",
+         len(diplo_hif), "individuals"),
         (axes[2], [[float(row["n_units"]) for row in complete if row["chr"] == chrom]
                    for chrom in ACRO], list(ACRO),
          [CHR_COLORS[c] for c in ACRO], "copy number of Complete arrays",
-         "c  Complete-array copy number", "cnv_chromosome_complete_only",
-         "complete_array_cnv"),
+         "c  Complete-array copy number (all assemblers)",
+         "cnv_chromosome_complete_only", "complete_array_cnv", None, ""),
     )
-    for ax, groups, labels, colors, ylabel, title, analysis, trait in panels:
+    for (ax, groups, labels, colors, ylabel, title, analysis, trait,
+         n_total_entities, entity) in panels:
         violin_with_box(ax, groups, labels, colors)
         ax.set_ylabel(ylabel)
         p_value = stat_p(stats_cnv, analysis, "kruskal_wallis", trait)
         if not math.isfinite(p_value):
             p_value = kruskal_p(groups)
         total_n = sum(len(values) for values in groups)
-        extra = ""
         if analysis == "cnv_superpopulation":
-            h_row = lookup_stat(stats_cnv,
-                                "cnv_superpopulation_hifiasm_only",
-                                "kruskal_wallis", trait)
-            h_p = stat_p(stats_cnv, "cnv_superpopulation_hifiasm_only",
-                         "kruskal_wallis", trait)
-            extra = (f"\nhifiasm-only Kruskal-Wallis {p_label(h_p)} "
-                     f"(N = {_num(h_row.get('n_a'), 0)})")
-        elif analysis == "cnv_chromosome_complete_only":
+            n_unassigned = n_total_entities - total_n
+            # Short lines: long single-line titles overlap neighbouring panels.
+            scope = (f"N = {total_n:,} assigned {entity}; "
+                     f"{n_total_entities:,} total, {n_unassigned:,} unassigned")
+            test_line = (f"Kruskal-Wallis {p_label(p_value)}; "
+                         "AFR/AMR/EAS/EUR/SAS")
+            extra = ""
+        else:
+            scope = f"N = {total_n:,} Complete arrays"
+            test_line = f"Kruskal-Wallis {p_label(p_value)}"
             s_row = lookup_stat(stats_cnv,
                                 "cnv_chromosome_all_assigned_sensitivity",
                                 "kruskal_wallis", "array_cnv_all_assigned")
             s_p = stat_p(stats_cnv,
                          "cnv_chromosome_all_assigned_sensitivity",
                          "kruskal_wallis", "array_cnv_all_assigned")
-            extra = (f"\nall-assigned sensitivity Kruskal-Wallis "
-                     f"{p_label(s_p)} (N = {_num(s_row.get('n_a'), 0)})")
-        ax.set_title(f"{title}\nKruskal-Wallis {p_label(p_value)} "
-                     f"(N = {total_n:,}){extra}", loc="left")
+            extra = (f"\nall-assigned sensitivity {p_label(s_p)} "
+                     f"(N = {_num(s_row.get('n_a'), 0)})")
+        ax.set_title(f"{title}\n{scope}\n{test_line}{extra}", loc="left")
     return save(fig, "figB_cnv_distributions", out_dir)
 
 
@@ -516,15 +525,20 @@ def figure_c(units: list[dict[str, str]], arrays: list[dict[str, str]],
     n_shift = int((codes == UNIT_CLASSES.index("Length shift")).sum())
     n_inv = int((codes == UNIT_CLASSES.index("Inversion")).sum())
     shift_p = stat_p(stats_sv, "shift_by_chromosome_assigned", "chi_square")
+    shift_hif_p = stat_p(
+        stats_sv, "shift_by_chromosome_assigned_hifiasm_only", "chi_square")
     position_p = stat_p(stats_sv, "shift_first_vs_interior_unit",
                         "fisher_exact")
-    ax1.set_title("a  Intra-array unit classes, Complete arrays\n"
+    ax1.set_title("a  Intra-array unit classes, Complete arrays (all assemblers)\n"
                   f"{n_units_complete:,} units: {n_shift:,} length-shifted "
                   f"({100 * n_shift / max(n_units_complete, 1):.1f} %), "
-                  f"{n_inv:,} inverted\nshift rate differs between assigned "
-                  f"chromosomes {p_label(shift_p)}\n"
-                  f"first vs interior unit (both next_start): Fisher "
-                  f"{p_label(position_p)}; last unit uses end-start", loc="left")
+                  f"{n_inv:,} inverted\n"
+                  f"assigned-chromosome shift: unit-level chi-square "
+                  f"{p_label(shift_p)} (hifiasm-only {p_label(shift_hif_p)}); "
+                  "units not independent\n"
+                  f"first vs interior (both next_start): unit-level Fisher "
+                  f"{p_label(position_p)}; last uses end-start (not pooled)",
+                  loc="left")
 
     # ---- panel 2: array span strip (shares the waterfall rows) ------------
     ranks = np.arange(len(spans)) + 0.5
@@ -853,9 +867,12 @@ def _self_test() -> int:
          else synthetic_cnv).append(row)
     check("all figure lookup keys resolve",
           missing_stat_keys(synthetic_cnv, synthetic_sv), [])
-    check("hifiasm-only diploid key",
-          stat_p(synthetic_cnv, "cnv_superpopulation_hifiasm_only",
+    check("hifiasm-only primary diploid key",
+          stat_p(synthetic_cnv, "cnv_superpopulation",
                  "kruskal_wallis", "diploid_total_cnv"), 0.01)
+    check("legacy pooled/hifiasm-only duplicate key absent",
+          math.isnan(stat_p(synthetic_cnv, "cnv_superpopulation_hifiasm_only",
+                            "kruskal_wallis", "diploid_total_cnv")), True)
     check("all-assigned sensitivity key",
           stat_p(synthetic_cnv, "cnv_chromosome_all_assigned_sensitivity",
                  "kruskal_wallis", "array_cnv_all_assigned"), 0.01)

@@ -29,9 +29,10 @@ cat ref_x1.bed 2>/dev/null
 echo
 
 echo "### 2. andro on 3x tandem array"
-"$PY" - <<'PY'
+REF="$REF" "$PY" - <<'PY'
+import os
 from Bio import SeqIO
-rec = next(SeqIO.parse("/storage/brno2/home/patrik-chupac/PV269/Project/.envs/andro/lib/python3.14/site-packages/andro/ref/KY962518-ROT.fa", "fasta"))
+rec = next(SeqIO.parse(os.environ["REF"], "fasta"))
 seq = str(rec.seq)
 open("ref_x3.fa", "w").write(">synthetic_3x\n" + seq * 3 + "\n")
 open("ref_rc.fa", "w").write(">synthetic_rc\n" + str(rec.seq.reverse_complement()) + "\n")

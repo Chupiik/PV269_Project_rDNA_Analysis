@@ -342,3 +342,33 @@ appends `/rc` and `andro` turns that into a directory path
 - Fresh `git clone` into `/tmp/pv269-clone-test` (no `results/`): `snakemake -n -p --profile profiles/metacentrum` schedules the 7 local jobs (`build_manifest`, `build_batch_tasks`, `parse_bed`, `merge_qc`, `stats_profile`, `plot_figures`, `all`), every target under `/tmp/pv269-clone-test/results/`; `grep -c '/storage/brno2/home/patrik-chupac/PV269/Project/results'` = **0**.
 - `src/config.py` imported from the clone resolves `PROJECT_DIR`/`RESULTS_DIR`/`BED_DIR`/`QC_DIR` inside the clone while `DATA_DIR` stays `/storage/brno2/home/patrik-chupac/diploma/data` (shared read-only input).
 - `{PROJECT}` cluster-placeholder expansion verified with a throwaway `--cluster 'echo {PROJECT}'` workflow in `/tmp` (no real submission).
+## 2026-12-13 — Session 8: hifiasm-only superpopulation audit + PBS hardening
+
+### ✅ Delivered
+| # | Item | Evidence |
+|---|---|---|
+| 1 | **Every superpopulation-stratified analysis is hifiasm-only primary** (RQ1 CNV, Complete-only CNV, QC rates, RQ2 length-shift rates); the old pooled + secondary `cnv_superpopulation_hifiasm_only` duplicate is gone | `stats_cnv.tsv` (137 rows), `stats_sv.tsv` (135 rows): omnibus `n_a` = 450 haplotypes / 225 individuals with `n_total=452/226`, `n_assigned=450/225`, `n_unassigned=2/1`; `qc_status_by_superpopulation` n_a = 13,366 assigned hifiasm arrays (13,461 total, 95 unassigned) |
+| 2 | **verkko retained where it belongs**: cohort totals (462 haplotypes / 231 individuals), assembler comparisons (`qc_status_by_assembly_method`, `shift_by_assembly_method`, figA panel b), chromosome-level and intra-array analyses (figC, `cnv_chromosome_*`, `shift_at_array_position`, core/IGS) | `stats_cnv.tsv`, `stats_sv.tsv`, `stage4_summary.txt`, `figA/B/C` |
+| 3 | **Exact N consistency**: `n_a` and `notes` no longer disagree; `add_rate_analysis` computes total/assigned entity counts instead of hard-coding them | per-individual N = 225 (226 total), per-haplotype N = 450 (452 total); Complete-only N = 198/199 individuals, 306/307 haplotypes; summary + figB subtitles carry the same numbers |
+| 4 | **Boundary estimator guard**: `analyse_boundaries` now raises if `first_unit`/`interior_unit` are not `next_start` or `last_unit` is not `end_minus_start`; the `end - start` last unit is never pooled with the comparable pair | `src/stats_profile.py`, `shift_at_array_position`, `shift_first_vs_interior_unit` (OR 1.002, p = 0.945) |
+| 5 | **Pseudoreplication-free superpopulation shift inference**: one rate per individual/haplotype; unit-level superpopulation table is descriptive only | `shift_rate_superpopulation_per_individual` p = 1.71e-09 (N = 225), `..._per_haplotype` p = 2.89e-14 (N = 450); Complete-only p = 3.80e-04 / 2.17e-05 (N = 198 / 306) |
+| 6 | **Assembler/phasing confounder sensitivity rows** added for chromosome QC, chromosome shift and phasing shift | `qc_status_by_chromosome_assigned_hifiasm_only` (p = 4.19e-07), `shift_by_chromosome_assigned_hifiasm_only` (p = 3.15e-04), `shift_by_phasing_hifiasm_only` (p = 1.77e-31) |
+| 7 | **Figures audited**: figB panels a–b are hifiasm-only (no pooled violins + secondary p); panel c keeps all assemblers; figA legend says `Assembly method` / `Phasing`; figC labels unit-level tests as descriptive and shows the hifiasm-only sensitivity p | `figA_assembly_qc`, `figB_cnv_distributions`, `figC_intra_array_waterfall`; PDF word-bbox check: **0 overlapping text pairs** in all three |
+| 8 | **PBS/Snakemake hardening**: SGE `-cwd` removed; `scripts/qsub_retry.sh` creates the `-o` directory and retries transient Kerberos/PBS failures with exponential backoff; `max-jobs-per-second: 1`, `max-status-checks-per-second: 1`, `restart-times: 3`; `jobs: 100`; remaining hard-coded checkout paths removed from PBS/diagnostic scripts | `profiles/metacentrum/config.yaml`, `scripts/qsub_retry.sh`, `scripts/01_pilot_andro.pbs`, `scripts/02_andro_array.pbs`, `scripts/03_map_and_qc.pbs`, `scripts/diagnostics/test_qsub_retry.sh` |
+| 9 | **Statistical edge fixes**: epsilon-squared truncated at 0 (the unbiased estimator can be slightly negative when H < df); 45S/IGS Levene/MWU explicitly marked as paired-component descriptive tests | `stats_cnv.tsv`, `stats_sv.tsv`, `stage4_summary.txt` caveats |
+
+### 🧪 Verification (safe: dry-run / local Stage 4 only, no qsub)
+- `python3 -m src.stats_profile --self-test` → **38/38**; `python3 -m src.plot_figures --self-test` → **19/19**.
+- `python3 -m src.stats_profile` and `python3 -m src.plot_figures --skip-dotplots` → regenerated all tables/figures; an independent assertion script over `stats_cnv.tsv`, `stats_sv.tsv`, `stage4_summary.txt` → **ALL OUTPUT ASSERTIONS PASSED**.
+- `snakemake -n -p --profile profiles/metacentrum` → **0 jobs** (all requested files present); `--forceall --dag` → **462 `annotate_rdna` + 462 `map_and_qc`** + parse/merge/stats/plot nodes, RC 0.
+- Fresh-copy portability check (`/tmp/pv269-clone.*`, source + `batch_tasks.tsv` only): **0** references to the original checkout's `results/`, **2,791** references under the copy; DAG resolves.
+- `bash scripts/diagnostics/test_qsub_retry.sh` → **PASS** (mock qsub fails twice, wrapper creates `logs/`, retries, passes the job id; profile has no active `-cwd`).
+- `git diff --check` clean; all `src/*.py` compile; all PBS/shell scripts `bash -n` clean.
+
+### 🐞 Critical review / caveats
+1. **HG005 is the only unassigned hifiasm individual** (2 haplotypes, 95 arrays). It is counted in `n_total` but excluded from the five-population `n_a`; the old notes said `n=452` next to `n_a=450`, which was confusing and is now explicit.
+2. **Unit-level chromosome/QC chi-squares remain descriptive** (units/arrays within a haplotype are not independent). They are labelled `descriptive_only` and the figure titles say so; only the superpopulation shift rates are tested on independent entities.
+3. **45S core and IGS are paired components of the same unit**, so the Levene/MWU independence assumption is violated; those p-values are now explicitly descriptive.
+4. **Phasing is confounded with assembly method** (8/10 verkko haplotypes are hic). The pooled phasing tests remain for completeness, but hifiasm-only sensitivity rows are provided and figA uses the hifiasm-only Fisher p for trio vs hic.
+5. **Epsilon-squared can be slightly negative** for non-significant Kruskal-Wallis tests; it is now truncated at zero rather than reported as negative variance explained.
+6. **The last-unit `end - start` artifact is real** (65.2 % vs 23.6 % shift rate). A runtime guard makes it impossible to silently pool it with `first_unit`/`interior_unit` if Stage 3 changes its length estimator.

@@ -29,7 +29,7 @@ round-trip (0 reverse units) is not a failure.
 
 Usage
 -----
-    cd /storage/brno2/home/patrik-chupac/PV269/Project
+    cd /path/to/Project
     python3 scripts/diagnostics/validate_stage2_test.py
     python3 scripts/diagnostics/validate_stage2_test.py --no-roundtrip
     python3 scripts/diagnostics/validate_stage2_test.py --bed-dir results/bed

@@ -53,7 +53,8 @@ STAGE 3  QC & chromosome mapping
         │   • assign chr13/14/15/21/22 via unique q-arm anchor; else `acrocentric_unassigned`
         ▼
 STAGE 4  profiling & visualization (localrules)
-            • CNV per chr / hap / diploid; hifiasm-stratified superpopulation tests
+            • CNV per chr / hap / diploid; hifiasm-only primary superpopulation tests
+              (verkko retained in cohort / assembler / chromosome / intra-array analyses)
             • 45S/IGS variance decomposition; homologue correlation + pat/mat symmetry
             • SV shift rates per individual / per haplotype (no unit pseudoreplication)
             • three array-position groups (first/interior next_start; last end-start)
@@ -74,13 +75,15 @@ DAG is validated with `snakemake --forceall --dag` (462 `annotate_rdna` + 462
 
 **Portable checkout root (2026-12-12):** `PROJECT = Path(workflow.basedir).resolve()`
 is the single anchor for every result/log/input path; `config/snakemake.yaml`
-has no `project_root` override and the PBS profile uses `-o {PROJECT}/logs`.
+has no `project_root` override and the PBS profile uses `-o {PROJECT}/logs/`.
 A fresh `git clone` therefore writes only inside its own `results/`/`logs/`
-(verified with a `/tmp` clone dry run: 0 references to the original checkout).
+(verified with a `/tmp` copy dry run: 0 references to the original checkout).
 `src/config.py` already derives `PROJECT_DIR` from `__file__`; only the shared
 read-only data (`diploma/data`) and external tool installations stay absolute.
-The two Snakemake-invoked PBS scripts resolve `PROJECT` from `$PROJECT` →
-`$PBS_O_WORKDIR` → their own location instead of a hard-coded checkout.
+The Snakemake-invoked PBS scripts resolve `PROJECT` from `$PROJECT` →
+`$PBS_O_WORKDIR` → their own location instead of a hard-coded checkout. PBS
+submission goes through `scripts/qsub_retry.sh` (creates `logs/`, retries
+transient Kerberos/PBS failures); SGE `-cwd` is never used.
 
 ## 3. Design patterns & conventions
 

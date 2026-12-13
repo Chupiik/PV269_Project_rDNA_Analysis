@@ -64,7 +64,10 @@
 #PBS -m ae
 #PBS -M chupacpatrik23@gmail.com
 #PBS -j oe
-#PBS -o /storage/brno2/home/patrik-chupac/PV269/Project/logs/
+#PBS -o logs/
+# Relative to the submission cwd (the docs say `cd /path/to/Project` first).
+# Manual qsub: `mkdir -p logs` first.  Snakemake's PBS profile creates it
+# automatically and overrides this with an absolute {PROJECT}/logs/.
 
 set -euo pipefail
 

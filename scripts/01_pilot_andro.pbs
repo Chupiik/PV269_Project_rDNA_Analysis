@@ -42,14 +42,23 @@
 #PBS -m ae
 #PBS -M chupacpatrik23@gmail.com
 #PBS -j oe
-#PBS -o /storage/brno2/home/patrik-chupac/PV269/Project/logs/
+#PBS -o logs/
+# Manual qsub: `mkdir -p logs` first.  The Snakemake profile overrides this
+# with an absolute {PROJECT}/logs/.
 
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
-# 0. Configuration
+# 0. Configuration -- resolve the checkout, never a hard-coded author path.
 # ---------------------------------------------------------------------------
-PROJECT="/storage/brno2/home/patrik-chupac/PV269/Project"
+if [ -z "${PROJECT:-}" ]; then
+    if [ -n "${PBS_O_WORKDIR:-}" ]; then
+        PROJECT="$PBS_O_WORKDIR"
+    else
+        PROJECT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+    fi
+fi
+mkdir -p "$PROJECT/logs"
 SAMPLE="${SAMPLE:-HG00097}"      # override with: qsub -v SAMPLE=...
 HAP="${HAP:-hap1}"               # hap1 | hap2
 ANDRO="${ANDRO_BIN:-$PROJECT/.envs/andro/bin/andro}"

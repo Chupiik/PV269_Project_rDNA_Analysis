@@ -32,9 +32,13 @@ RQ1  copy-number variation & assembly QC
     * Kruskal-Wallis across HPRC superpopulations (AFR/AMR/EAS/EUR/SAS,
       ``unassigned`` excluded) and across chr13/14/15/21/22 (``Complete`` only),
       each followed by pairwise Mann-Whitney U with Benjamini-Hochberg FDR;
-    * the same superpopulation tests **stratified to hifiasm** (452
-      haplotypes / 226 individuals), because verkko collapses arrays and is
-      8/10 EUR; hifiasm-only trio/hic ``Complete`` recovery (Fisher);
+    * **hifiasm-only is the primary basis of every superpopulation test**
+      (450 assigned haplotypes / 225 individuals; 452 / 226 including the two
+      unassigned haplotypes of HG005).  The 10 verkko haplotypes stay in the
+      cohort totals, assembler comparisons and chromosome/intra-array analyses,
+      but are excluded here: 4/5 verkko individuals (8/10 haplotypes) are EUR
+      and have almost no unplaced contigs, which would depress EUR unit counts;
+    * hifiasm-only trio/hic ``Complete`` recovery (Fisher);
     * within-individual homologue correlation (Spearman) and ``pat`` vs ``mat``
       symmetry (Wilcoxon signed-rank), plus diploid CNV by biological sex;
     * ``Complete`` vs ``Truncated`` rates by chromosome, ``assembly_method``
@@ -124,6 +128,35 @@ SHIFT_MIN = CANON - config.CANONICAL_UNIT_TOLERANCE_BP   # 43,838 bp
 SHIFT_MAX = CANON + config.CANONICAL_UNIT_TOLERANCE_BP   # 45,838 bp
 #: Superpopulation order used in every table and figure.
 SUPERPOPS = config.SUPERPOP_ORDER                 # AFR, AMR, EAS, EUR, SAS
+#: Every superpopulation-stratified analysis uses this assembler only.
+#: verkko remains in cohort totals, assembler QC and chromosome/intra-array
+#: analyses, but 4/5 verkko individuals (8/10 haplotypes) are EUR and have
+#: almost no unplaced contigs, so pooling it would confound ancestry tests.
+SUPERPOP_ASSEMBLY = "hifiasm"
+
+
+def is_hifiasm(row: dict[str, str]) -> bool:
+    """True when ``row['assembly_method']`` is ``hifiasm``."""
+    return row.get("assembly_method") == SUPERPOP_ASSEMBLY
+
+
+def hifiasm_only(rows: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Rows whose ``assembly_method`` is ``hifiasm`` (superpopulation basis)."""
+    return [row for row in rows if is_hifiasm(row)]
+
+
+def superpop_scope_note(n_total: int, n_assigned: int, entity: str,
+                        extra: str = "") -> str:
+    """Provenance note for a hifiasm-only superpopulation omnibus row.
+
+    ``n_a`` on that row is ``n_assigned`` (the sum of the five group sizes);
+    ``n_total`` keeps the two unassigned hifiasm haplotypes / one individual
+    visible so ``notes`` and ``n_a`` can never silently disagree.
+    """
+    note = (f"assembly_method={SUPERPOP_ASSEMBLY};unit={entity};"
+            f"n_total={n_total};n_assigned={n_assigned};"
+            f"n_unassigned={n_total - n_assigned};unassigned_excluded")
+    return note + (f";{extra}" if extra else "")
 
 
 # --------------------------------------------------------------------------- #
@@ -295,10 +328,14 @@ def kruskal_pairwise(
         return result
     df = len(data) - 1
     epsilon_sq = (h_stat - df) / (total_n - df) if total_n > df else math.nan
+    # The unbiased epsilon^2 estimator can be slightly negative when H < df;
+    # truncate at zero so the effect column is a variance-explained measure.
+    if np.isfinite(epsilon_sq):
+        epsilon_sq = max(0.0, epsilon_sq)
     table.add(rq=rq, analysis=analysis, trait=trait, group_by=group_by,
               group_a="all", n_a=total_n, test="kruskal_wallis",
               statistic=h_stat, df=df, p_value=p_value, effect=epsilon_sq,
-              notes=f"k={len(labels)};epsilon_squared;{notes}")
+              notes=f"k={len(labels)};epsilon_squared_truncated_at_zero;{notes}")
     result.update(H=h_stat, p=p_value, df=df, epsilon_sq=epsilon_sq)
 
     pairs: list[tuple[str, str, float, float, float]] = []
@@ -530,7 +567,13 @@ def add_rate_analysis(
     entity_label: str,
     notes: str = "",
 ) -> dict[str, object]:
-    """Per-entity shift rates by superpopulation: descriptives + KW + pairs."""
+    """Per-entity shift rates by superpopulation: descriptives + KW + pairs.
+
+    ``n_a`` on the omnibus row is the number of *assigned* entities (the sum
+    of the five group sizes).  ``n_total``/``n_assigned`` in the note make the
+    two unassigned hifiasm haplotypes / one individual explicit instead of
+    silently disagreeing with ``n_a``.
+    """
     groups: dict[str, list[float]] = {pop: [] for pop in order}
     totals: dict[str, list[int]] = {pop: [0, 0] for pop in order}
     for key, (n_shifted, n_reliable) in counts.items():
@@ -540,6 +583,8 @@ def add_rate_analysis(
         groups[pop].append(n_shifted / n_reliable)
         totals[pop][0] += n_shifted
         totals[pop][1] += n_reliable
+    n_total = len(counts)
+    n_assigned = sum(len(values) for values in groups.values())
     for pop in order:
         values = groups[pop]
         if not values:
@@ -558,10 +603,14 @@ def add_rate_analysis(
         table, rq=rq, analysis=analysis, trait=trait,
         group_by="superpopulation", groups=groups, order=order,
         notes=f"rate=n_shifted/n_reliable;entity={entity_label};"
+              f"n_total={n_total};n_assigned={n_assigned};"
+              f"n_unassigned={n_total - n_assigned};"
               f"unassigned_excluded;{notes}",
     )
     result["groups"] = groups
     result["totals"] = totals
+    result["n_entities_total"] = n_total
+    result["n_entities_assigned"] = n_assigned
     return result
 
 
@@ -609,7 +658,9 @@ def analyse_core_igs(units: list[dict[str, str]],
     """``45S`` core vs ``IGS`` variance decomposition (RQ2)."""
     anchor, igs, counts = core_igs_values(units)
     common = ("len_reliable=True;igs_len>=0;unit=unit;"
-              "igs_len=unit_len-anchor_len")
+              "igs_len=unit_len-anchor_len;"
+              "paired_components_from_same_unit;"
+              "independence_assumption_violated;descriptive_only")
     d_anchor = table.describe(
         rq="RQ2", analysis="core_igs_variance", trait="anchor_len_45s",
         group_by="component", label="45S_core", values=anchor,
@@ -924,11 +975,36 @@ def analyse_rq1(units: list[dict[str, str]], arrays: list[dict[str, str]],
                        notes="source=array_qc;status=Complete;unit=array")
     result["per_chr"] = per_chr
 
-    # ---- superpopulation summary table -------------------------------------
+    # ---- superpopulation basis: hifiasm only -------------------------------
+    # verkko is deliberately excluded from *every* superpopulation-stratified
+    # test (CNV, QC rates and length-shift rates): 4/5 verkko individuals
+    # (8/10 haplotypes) are EUR and have almost no unplaced contigs, which
+    # artificially depresses EUR total unit counts.  It remains in cohort
+    # totals, assembler comparisons and chromosome/intra-array analyses.
+    haplo_hif = hifiasm_only(haplo)
+    diplo_hif = hifiasm_only(diplo)
+    assigned_hif_haps = _superpop_rows(haplo_hif)
+    assigned_hif_indivs = _superpop_rows(diplo_hif)
+    n_hif_haps = len(haplo_hif)
+    n_hif_indivs = len(diplo_hif)
+    n_assigned_haps = len(assigned_hif_haps)
+    n_assigned_indivs = len(assigned_hif_indivs)
+    result.update(
+        n_hifiasm_haplotypes=n_hif_haps,
+        n_hifiasm_individuals=n_hif_indivs,
+        n_superpop_haplotypes=n_assigned_haps,
+        n_superpop_individuals=n_assigned_indivs,
+        n_superpop_unassigned_haplotypes=n_hif_haps - n_assigned_haps,
+        n_superpop_unassigned_individuals=n_hif_indivs - n_assigned_indivs,
+    )
+
+    # ---- superpopulation summary table (hifiasm only) ----------------------
     superpop_stats = []
     for pop in SUPERPOPS:
-        haps = [row for row in haplo if row["superpopulation"] == pop]
-        indivs = [row for row in diplo if row["superpopulation"] == pop]
+        haps = [row for row in assigned_hif_haps
+                if row["superpopulation"] == pop]
+        indivs = [row for row in assigned_hif_indivs
+                  if row["superpopulation"] == pop]
         superpop_stats.append({
             "superpopulation": pop,
             "n_haplotypes": len(haps),
@@ -940,38 +1016,49 @@ def analyse_rq1(units: list[dict[str, str]], arrays: list[dict[str, str]],
         })
     result["superpop_stats"] = superpop_stats
 
-    # ---- Kruskal-Wallis: superpopulations ---------------------------------
+    # ---- Kruskal-Wallis: superpopulations (hifiasm only) -------------------
+    # n_a on each omnibus row is n_assigned (450 / 225); notes carry n_total
+    # (452 / 226) so the two unassigned hifiasm haplotypes stay explicit.
     result["kw_haploid_superpop"] = kruskal_pairwise(
         table, rq="RQ1", analysis="cnv_superpopulation",
         trait="haploid_total_cnv", group_by="superpopulation",
-        groups=groups_by(_superpop_rows(haplo), "superpopulation", "n_units"),
-        order=SUPERPOPS, notes="unit=haplotype;unassigned_excluded")
+        groups=groups_by(assigned_hif_haps, "superpopulation", "n_units"),
+        order=SUPERPOPS,
+        notes=superpop_scope_note(n_hif_haps, n_assigned_haps, "haplotype",
+                                  "total_cnv"))
     result["kw_diploid_superpop"] = kruskal_pairwise(
         table, rq="RQ1", analysis="cnv_superpopulation",
         trait="diploid_total_cnv", group_by="superpopulation",
-        groups=groups_by(_superpop_rows(diplo), "superpopulation", "n_units"),
-        order=SUPERPOPS, notes="unit=individual;derived_from=haplotype")
+        groups=groups_by(assigned_hif_indivs, "superpopulation", "n_units"),
+        order=SUPERPOPS,
+        notes=superpop_scope_note(n_hif_indivs, n_assigned_indivs,
+                                  "individual", "derived_from=haplotype"))
     result["kw_haploid_complete_superpop"] = kruskal_pairwise(
         table, rq="RQ1", analysis="cnv_superpopulation_complete_only",
         trait="haploid_complete_cnv", group_by="superpopulation",
-        groups=groups_by(_superpop_rows(haplo), "superpopulation",
+        groups=groups_by(assigned_hif_haps, "superpopulation",
                          "n_units_complete"),
-        order=SUPERPOPS, notes="Complete arrays only;unassigned_excluded")
+        order=SUPERPOPS,
+        notes=superpop_scope_note(n_hif_haps, n_assigned_haps, "haplotype",
+                                  "Complete_arrays_only"))
 
     # ---- Kruskal-Wallis: acrocentric chromosomes (Complete only) ----------
+    # Chromosome-level analyses intentionally keep every assembler.
     result["kw_complete_chr"] = kruskal_pairwise(
         table, rq="RQ1", analysis="cnv_chromosome_complete_only",
         trait="complete_array_cnv", group_by="chr",
         groups=groups_by([row for row in complete if row["chr"] in ACRO],
                          "chr", "n_units"),
-        order=ACRO, notes="status=Complete;unit=array;unassigned_excluded")
+        order=ACRO, notes="status=Complete;unit=array;unassigned_excluded;"
+                          "all_assemblers")
     result["kw_haplotype_chr_complete"] = kruskal_pairwise(
         table, rq="RQ1", analysis="cnv_chromosome_complete_only",
         trait="haplotype_chr_complete_cnv", group_by="chr",
         groups=groups_by([row for row in cnv if row["scope"] == "haplotype_chr"
                           and row["chr"] in ACRO], "chr", "n_units_complete"),
         order=ACRO, notes="scope=haplotype_chr;n_units_complete;"
-                          "unit=haplotype-chromosome;zeros_included")
+                          "unit=haplotype-chromosome;zeros_included;"
+                          "all_assemblers")
     # Same comparison restricted to haplotype-chromosomes that actually carry a
     # Complete array, i.e. copy number *given* that the array passed flank QC.
     result["kw_haplotype_chr_complete_positive"] = kruskal_pairwise(
@@ -982,35 +1069,7 @@ def analyse_rq1(units: list[dict[str, str]], arrays: list[dict[str, str]],
                           and int(row["n_arrays_complete"]) > 0],
                          "chr", "n_units_complete"),
         order=ACRO, notes="scope=haplotype_chr;n_arrays_complete>0;"
-                          "unit=haplotype-chromosome")
-
-    # ---- hifiasm-only superpopulation tests --------------------------------
-    # verkko collapses arrays (mean ~14.6 copies vs ~112.3 in hifiasm) and 8/10
-    # verkko haplotypes sit in EUR, so the pooled superpopulation tests are
-    # confounded by assembly method.  Repeat the CNV tests within hifiasm.
-    haplo_hif = [row for row in haplo
-                 if row["assembly_method"] == "hifiasm"]
-    diplo_hif = [row for row in diplo
-                 if row["assembly_method"] == "hifiasm"]
-    result["n_hifiasm_haplotypes"] = len(haplo_hif)
-    result["n_hifiasm_individuals"] = len(diplo_hif)
-    result["kw_haploid_superpop_hifiasm"] = kruskal_pairwise(
-        table, rq="RQ1", analysis="cnv_superpopulation_hifiasm_only",
-        trait="haploid_total_cnv", group_by="superpopulation",
-        groups=groups_by(_superpop_rows(haplo_hif), "superpopulation",
-                         "n_units"),
-        order=SUPERPOPS,
-        notes=f"assembly_method=hifiasm;unit=haplotype;n={len(haplo_hif)};"
-              "unassigned_excluded;stratified_to_remove_assembly_confounding")
-    result["kw_diploid_superpop_hifiasm"] = kruskal_pairwise(
-        table, rq="RQ1", analysis="cnv_superpopulation_hifiasm_only",
-        trait="diploid_total_cnv", group_by="superpopulation",
-        groups=groups_by(_superpop_rows(diplo_hif), "superpopulation",
-                         "n_units"),
-        order=SUPERPOPS,
-        notes=f"assembly_method=hifiasm;unit=individual;n={len(diplo_hif)};"
-              "derived_from=haplotype;unassigned_excluded;"
-              "stratified_to_remove_assembly_confounding")
+                          "unit=haplotype-chromosome;all_assemblers")
 
     # ---- sensitivity: all chromosome-assigned arrays, no Complete filter ---
     assigned_arrays = [row for row in arrays if row["chr"] in ACRO]
@@ -1074,28 +1133,63 @@ def analyse_qc_rates(arrays: list[dict[str, str]],
     chr_acro = {chrom: chr_all[chrom] for chrom in ACRO}
     by_method = counts_by("assembly_method")
     by_phasing = counts_by("phasing")
-    by_superpop = counts_by("superpopulation")
+
+    # Superpopulation QC is hifiasm-only, exactly like the CNV and RQ2
+    # superpopulation tests.  Unassigned arrays (HG005, 95 arrays) are counted
+    # in n_total but excluded from the five-population table.
+    hif_arrays = hifiasm_only(arrays)
+    by_superpop = {pop: {"Complete": 0, "Truncated": 0} for pop in SUPERPOPS}
+    for row in hif_arrays:
+        if row["superpopulation"] in by_superpop:
+            by_superpop[row["superpopulation"]][row["status"]] += 1
+    n_superpop_arrays = sum(sum(counts.values())
+                            for counts in by_superpop.values())
     result.update(chr_all=chr_all, chr_acro=chr_acro, by_method=by_method,
-                  by_phasing=by_phasing, by_superpop=by_superpop)
+                  by_phasing=by_phasing, by_superpop=by_superpop,
+                  n_hifiasm_arrays=len(hif_arrays),
+                  n_superpop_arrays=n_superpop_arrays)
 
     contingency(table, rq="RQ1", analysis="qc_status_by_chromosome",
                 trait="array_status", group_by="chr", counts=chr_all,
-                labels=("Complete", "Truncated"), order=chr_order, notes=note)
+                labels=("Complete", "Truncated"), order=chr_order,
+                notes=note + ";all_assemblers")
     contingency(table, rq="RQ1", analysis="qc_status_by_chromosome_assigned",
                 trait="array_status", group_by="chr", counts=chr_acro,
                 labels=("Complete", "Truncated"), order=ACRO,
-                notes=note + ";acrocentric_unassigned_excluded")
+                notes=note + ";acrocentric_unassigned_excluded;all_assemblers")
     contingency(table, rq="RQ1", analysis="qc_status_by_assembly_method",
                 trait="array_status", group_by="assembly_method",
                 counts=by_method, labels=("Complete", "Truncated"),
-                notes=note)
+                notes=note + ";all_assemblers;assembler_comparison")
     contingency(table, rq="RQ1", analysis="qc_status_by_phasing",
                 trait="array_status", group_by="phasing", counts=by_phasing,
-                labels=("Complete", "Truncated"), notes=note)
-    contingency(table, rq="RQ1", analysis="qc_status_by_superpopulation",
-                trait="array_status", group_by="superpopulation",
-                counts=by_superpop, labels=("Complete", "Truncated"),
-                notes=note)
+                labels=("Complete", "Truncated"),
+                notes=note + ";all_assemblers;confounded_by_assembly_method")
+    contingency(
+        table, rq="RQ1", analysis="qc_status_by_superpopulation",
+        trait="array_status", group_by="superpopulation",
+        counts=by_superpop, labels=("Complete", "Truncated"),
+        order=SUPERPOPS,
+        notes=note + ";" + superpop_scope_note(
+            len(hif_arrays), n_superpop_arrays, "array",
+            "Complete_array_recovery"))
+
+    # Sensitivity: does the chromosome QC contrast change without verkko?
+    # (It does not drive the conclusion, but the row makes the check auditable.)
+    chr_acro_hif = {
+        chrom: {"Complete": 0, "Truncated": 0} for chrom in ACRO
+    }
+    for row in hif_arrays:
+        if row["chr"] in chr_acro_hif:
+            chr_acro_hif[row["chr"]][row["status"]] += 1
+    result["chr_acro_hifiasm"] = chr_acro_hif
+    contingency(
+        table, rq="RQ1",
+        analysis="qc_status_by_chromosome_assigned_hifiasm_only",
+        trait="array_status", group_by="chr", counts=chr_acro_hif,
+        labels=("Complete", "Truncated"), order=ACRO,
+        notes=note + ";acrocentric_unassigned_excluded;"
+              "assembly_method=hifiasm;sensitivity_for_assembly_confounding")
 
     # hifiasm-only phasing comparison: verkko is 8/10 hic and collapses arrays,
     # so the pooled trio/hic recovery contrast is partly an assembly contrast.
@@ -1197,55 +1291,107 @@ def analyse_rq2(units: list[dict[str, str]], arrays: list[dict[str, str]],
                     f"arrays_with_inversion={len(inverted_arrays)};"
                     f"fully_inverted_arrays={len(fully_inverted)};"
                     f"mixed_strand_arrays={len(mixed_arrays)}")
-    # ---- per-chromosome / per-superpopulation shift rates ------------------
+    # ---- per-chromosome / per-assembler / per-phasing shift rates ----------
+    # These stay cohort-wide (all assemblers), as required for the assembler
+    # comparison and chromosome/intra-array analyses.  Unit-level p-values are
+    # descriptive: units inside one haplotype are not independent.
     chr_order = ACRO + (ACRO_LABEL,)
     by_chr = {chrom: {"Length shift": 0, "Canonical": 0} for chrom in chr_order}
+    by_chr_hif = {chrom: {"Length shift": 0, "Canonical": 0} for chrom in ACRO}
     by_superpop = {pop: {"Length shift": 0, "Canonical": 0} for pop in SUPERPOPS}
     by_method: dict[str, dict[str, int]] = {}
     by_phasing: dict[str, dict[str, int]] = {}
+    by_phasing_hif: dict[str, dict[str, int]] = {}
+    reliable_hif = [unit for unit in reliable if is_hifiasm(unit)]
     for unit in reliable:
         moved = "Length shift" if is_shifted(unit) else "Canonical"
         if unit["chr"] in by_chr:
             by_chr[unit["chr"]][moved] += 1
-        if unit["superpopulation"] in by_superpop:
-            by_superpop[unit["superpopulation"]][moved] += 1
         by_method.setdefault(unit["assembly_method"],
                              {"Length shift": 0, "Canonical": 0})[moved] += 1
         by_phasing.setdefault(unit["phasing"],
                               {"Length shift": 0, "Canonical": 0})[moved] += 1
+        if not is_hifiasm(unit):
+            continue
+        if unit["chr"] in by_chr_hif:
+            by_chr_hif[unit["chr"]][moved] += 1
+        if unit["superpopulation"] in by_superpop:
+            by_superpop[unit["superpopulation"]][moved] += 1
+        by_phasing_hif.setdefault(unit["phasing"],
+                                  {"Length shift": 0, "Canonical": 0})[moved] += 1
+    n_hif_units = len(reliable_hif)
+    n_superpop_units = sum(sum(counts.values())
+                           for counts in by_superpop.values())
+    hif_hap_tags = {u["tag"] for u in reliable_hif}
+    hif_samples = {u["sample_id"] for u in reliable_hif}
+    assigned_hif_hap_tags = {u["tag"] for u in reliable_hif
+                             if u["superpopulation"] in SUPERPOPS}
+    assigned_hif_samples = {u["sample_id"] for u in reliable_hif
+                            if u["superpopulation"] in SUPERPOPS}
     result.update(by_chr=by_chr, by_superpop=by_superpop, by_method=by_method,
-                  by_phasing=by_phasing)
-    note = "unit=unit;len_reliable_only"
+                  by_phasing=by_phasing, by_chr_hifiasm=by_chr_hif,
+                  by_phasing_hifiasm=by_phasing_hif,
+                  n_hifiasm_reliable_units=n_hif_units,
+                  n_superpop_reliable_units=n_superpop_units,
+                  n_hifiasm_reliable_haplotypes=len(hif_hap_tags),
+                  n_superpop_reliable_haplotypes=len(assigned_hif_hap_tags),
+                  n_hifiasm_reliable_individuals=len(hif_samples),
+                  n_superpop_reliable_individuals=len(assigned_hif_samples))
+    note = ("unit=unit;len_reliable_only;"
+            "units_within_haplotype_not_independent;descriptive_only")
     contingency(table, rq="RQ2", analysis="shift_by_chromosome",
                 trait="length_shifted", group_by="chr", counts=by_chr,
                 labels=("Length shift", "Canonical"), order=chr_order,
-                notes=note)
+                notes=note + ";all_assemblers")
     contingency(table, rq="RQ2", analysis="shift_by_chromosome_assigned",
                 trait="length_shifted", group_by="chr",
                 counts={chrom: by_chr[chrom] for chrom in ACRO},
                 labels=("Length shift", "Canonical"), order=ACRO,
-                notes=note + ";acrocentric_unassigned_excluded")
+                notes=note + ";acrocentric_unassigned_excluded;all_assemblers")
+    contingency(
+        table, rq="RQ2",
+        analysis="shift_by_chromosome_assigned_hifiasm_only",
+        trait="length_shifted", group_by="chr", counts=by_chr_hif,
+        labels=("Length shift", "Canonical"), order=ACRO,
+        notes=note + ";acrocentric_unassigned_excluded;"
+              "assembly_method=hifiasm;sensitivity_for_assembly_confounding")
     # Unit-level superpopulation counts stay descriptive: units within one
     # haplotype/individual are not independent, so a unit-level chi-square is
-    # pseudoreplicated.  Inference uses per-entity rates below.
+    # pseudoreplicated.  Inference uses per-entity rates below.  The table is
+    # hifiasm-only, matching every other superpopulation analysis.
     descriptive_rates(
         table, rq="RQ2", analysis="shift_by_superpopulation",
         trait="length_shifted", group_by="superpopulation",
         counts=by_superpop, labels=("Length shift", "Canonical"),
         event="Length shift", order=SUPERPOPS,
-        notes=note + ";use_per_individual_or_per_haplotype_rate_tests")
+        notes=note + f";assembly_method={SUPERPOP_ASSEMBLY};"
+              f"n_total_units={n_hif_units};n_assigned_units={n_superpop_units};"
+              f"n_total_haplotypes={len(hif_hap_tags)};"
+              f"n_assigned_haplotypes={len(assigned_hif_hap_tags)};"
+              f"n_total_individuals={len(hif_samples)};"
+              f"n_assigned_individuals={len(assigned_hif_samples)};"
+              "unassigned_excluded;"
+              "use_per_individual_or_per_haplotype_rate_tests")
     contingency(table, rq="RQ2", analysis="shift_by_assembly_method",
                 trait="length_shifted", group_by="assembly_method",
                 counts=by_method, labels=("Length shift", "Canonical"),
-                notes=note)
+                notes=note + ";all_assemblers;assembler_comparison")
     contingency(table, rq="RQ2", analysis="shift_by_phasing",
                 trait="length_shifted", group_by="phasing",
                 counts=by_phasing, labels=("Length shift", "Canonical"),
-                notes=note)
+                notes=note + ";all_assemblers;confounded_by_assembly_method")
+    contingency(
+        table, rq="RQ2", analysis="shift_by_phasing_hifiasm_only",
+        trait="length_shifted", group_by="phasing",
+        counts=by_phasing_hif, labels=("Length shift", "Canonical"),
+        order=("trio", "hic"),
+        notes=note + ";assembly_method=hifiasm;"
+              "sensitivity_for_assembly_confounding")
 
     # ---- pseudoreplication-free superpopulation tests ----------------------
     # One rate per individual (n_shifted/n_reliable over both haplotypes) and
     # one per haplotype; the entity, not the unit, is the independent sample.
+    # Both use hifiasm only, matching the other superpopulation analyses.
     rate_tests: dict[str, object] = {}
     rate_specs = (
         ("individual", lambda u: u["sample_id"],
@@ -1256,16 +1402,17 @@ def analyse_rq2(units: list[dict[str, str]], arrays: list[dict[str, str]],
          "haplotype_shift_rate"),
     )
     for entity, key_func, analysis, trait in rate_specs:
-        counts, meta = entity_shift_counts(reliable, key_func)
+        counts, meta = entity_shift_counts(reliable_hif, key_func)
         rate_tests[entity] = add_rate_analysis(
             table, rq="RQ2", analysis=analysis, trait=trait,
             counts=counts, meta=meta, order=SUPERPOPS,
             entity_label=entity,
-            notes="scope=all_reliable_units;"
-                  f"n_{entity}s={len(counts)}")
-        rate_tests[entity]["n_entities"] = len(counts)
+            notes=f"scope=all_reliable_units;"
+                  f"assembly_method={SUPERPOP_ASSEMBLY}")
+        rate_tests[entity]["n_entities"] = \
+            rate_tests[entity]["n_entities_assigned"]
 
-    complete_reliable = [unit for unit in reliable
+    complete_reliable = [unit for unit in reliable_hif
                          if unit["status"] == "Complete"]
     for entity, key_func, analysis, trait in rate_specs:
         counts, meta = entity_shift_counts(complete_reliable, key_func)
@@ -1276,10 +1423,11 @@ def analyse_rq2(units: list[dict[str, str]], arrays: list[dict[str, str]],
             trait=f"{trait}_complete_only",
             counts=counts, meta=meta, order=SUPERPOPS,
             entity_label=entity,
-            notes="scope=Complete_arrays_only;any_chromosome;"
-                  f"n_{entity}s_with_data={len(counts)};"
+            notes=f"scope=Complete_arrays_only;any_chromosome;"
+                  f"assembly_method={SUPERPOP_ASSEMBLY};"
                   "entities_without_a_reliable_Complete_unit_excluded")
-        rate_tests[key]["n_entities"] = len(counts)
+        rate_tests[key]["n_entities"] = \
+            rate_tests[key]["n_entities_assigned"]
     result["rate_tests"] = rate_tests
     result["n_complete_reliable_units"] = len(complete_reliable)
 
@@ -1346,7 +1494,21 @@ def analyse_boundaries(units: list[dict[str, str]], arrays: list[dict[str, str]]
         label: "+".join(sorted({u["len_method"] for u in positions[label]}))
         for label in order
     }
-    common = "arrays_with_ge2_units;len_reliable_only;unit=unit"
+    # Guard the length-estimator contract.  If Stage 3 ever changes how an
+    # edge unit is measured, fail loudly instead of silently pooling the
+    # end-start artifact with the comparable next_start units.
+    expected_method = {
+        "first_unit": "next_start",
+        "interior_unit": "next_start",
+        "last_unit": "end_minus_start",
+    }
+    for label, expected in expected_method.items():
+        if positions[label] and methods[label] != expected:
+            raise ValueError(
+                f"{label}: unexpected len_method {methods[label]!r}, "
+                f"expected {expected!r}; refusing to pool length estimators")
+    common = ("arrays_with_ge2_units;len_reliable_only;unit=unit;"
+              "estimator_guard=passed")
     for label in order:
         table.describe(
             rq="RQ2", analysis="shift_at_array_position", trait="unit_len",
@@ -1461,8 +1623,6 @@ def _kw_analysis(key: str) -> str:
         "kw_complete_chr": "cnv_chromosome_complete_only",
         "kw_haplotype_chr_complete": "cnv_chromosome_complete_only",
         "kw_haplotype_chr_complete_positive": "cnv_chromosome_complete_only",
-        "kw_haploid_superpop_hifiasm": "cnv_superpopulation_hifiasm_only",
-        "kw_diploid_superpop_hifiasm": "cnv_superpopulation_hifiasm_only",
         "kw_all_assigned_chr": "cnv_chromosome_all_assigned_sensitivity",
     }[key]
 
@@ -1483,11 +1643,23 @@ def build_summary(rq1: dict[str, object], qc: dict[str, object],
     add("outputs              : results/tables/{stats_cnv,stats_sv}.tsv")
     add("                       results/figures/{figA,figB,figC}_*.{png,pdf}")
     add("")
-    add(f"haplotypes           : {_int(rq1['n_haplotypes'])}")
-    add(f"diploid individuals  : {_int(rq1['n_individuals'])}")
+    add(f"cohort haplotypes    : {_int(rq1['n_haplotypes'])} "
+        f"(hifiasm {_int(rq1['n_hifiasm_haplotypes'])}, verkko "
+        f"{_int(rq1['n_haplotypes'] - rq1['n_hifiasm_haplotypes'])})")
+    add(f"cohort individuals   : {_int(rq1['n_individuals'])} "
+        f"(hifiasm {_int(rq1['n_hifiasm_individuals'])}, verkko "
+        f"{_int(rq1['n_individuals'] - rq1['n_hifiasm_individuals'])})")
     add(f"tandem arrays        : {_int(rq1['n_arrays'])} "
         f"({_int(rq1['n_arrays_complete'])} Complete, "
         f"{100 * rq1['n_arrays_complete'] / rq1['n_arrays']:.1f} %)")
+    add(f"superpopulation basis: hifiasm-only, "
+        f"{_int(rq1['n_superpop_haplotypes'])} assigned haplotypes / "
+        f"{_int(rq1['n_superpop_individuals'])} individuals across "
+        "AFR/AMR/EAS/EUR/SAS")
+    add(f"                       "
+        f"{_int(rq1['n_superpop_unassigned_haplotypes'])} hifiasm haplotypes / "
+        f"{_int(rq1['n_superpop_unassigned_individuals'])} individual (HG005) "
+        "unassigned, excluded")
     add("")
     add("-" * 78)
     add("RQ1  COPY-NUMBER VARIATION & ASSEMBLY QC")
@@ -1525,7 +1697,7 @@ def build_summary(rq1: dict[str, object], qc: dict[str, object],
             f"{rate:>8.1f}{stats['units']:>9,}{stats['units_complete']:>16,}"
             f"{_num(med):>21}")
     add("")
-    add("Per superpopulation (unassigned excluded from the tests)")
+    add("Per superpopulation (hifiasm-only; unassigned excluded from tests)")
     add("  superpop  haplotypes  individuals  med haploid  med diploid  "
         "med Complete")
     for stats in rq1["superpop_stats"]:
@@ -1536,17 +1708,14 @@ def build_summary(rq1: dict[str, object], qc: dict[str, object],
     add("")
     add("Kruskal-Wallis + pairwise Mann-Whitney U (Benjamini-Hochberg FDR)")
     for label, key, trait in (
-        ("haploid total CNV by superpopulation", "kw_haploid_superpop",
-         "haploid_total_cnv"),
-        ("diploid total CNV by superpopulation", "kw_diploid_superpop",
-         "diploid_total_cnv"),
-        (f"hifiasm-only haploid CNV by superpopulation "
-         f"(N={rq1['n_hifiasm_haplotypes']})",
-         "kw_haploid_superpop_hifiasm", "haploid_total_cnv"),
-        (f"hifiasm-only diploid CNV by superpopulation "
-         f"(N={rq1['n_hifiasm_individuals']})",
-         "kw_diploid_superpop_hifiasm", "diploid_total_cnv"),
-        ("haploid Complete-only CNV by superpopulation",
+        (f"hifiasm-only haploid total CNV by superpopulation "
+         f"(N={rq1['n_superpop_haplotypes']} assigned)",
+         "kw_haploid_superpop", "haploid_total_cnv"),
+        (f"hifiasm-only diploid total CNV by superpopulation "
+         f"(N={rq1['n_superpop_individuals']} assigned)",
+         "kw_diploid_superpop", "diploid_total_cnv"),
+        (f"hifiasm-only haploid Complete-only CNV by superpopulation "
+         f"(N={rq1['n_superpop_haplotypes']} assigned)",
          "kw_haploid_complete_superpop", "haploid_complete_cnv"),
         ("Complete-array CNV by chromosome", "kw_complete_chr",
          "complete_array_cnv"),
@@ -1582,7 +1751,9 @@ def build_summary(rq1: dict[str, object], qc: dict[str, object],
         ("by chromosome (assigned only)", "qc_status_by_chromosome_assigned"),
         ("by assembly_method", "qc_status_by_assembly_method"),
         ("by phasing", "qc_status_by_phasing"),
-        ("by superpopulation", "qc_status_by_superpopulation"),
+        ("by superpopulation (hifiasm-only)", "qc_status_by_superpopulation"),
+        ("by chromosome (assigned, hifiasm-only sensitivity)",
+         "qc_status_by_chromosome_assigned_hifiasm_only"),
     ):
         row = _row_for(rows_cnv, analysis, "chi_square")
         fisher = _row_for(rows_cnv, analysis, "fisher_exact")
@@ -1594,7 +1765,8 @@ def build_summary(rq1: dict[str, object], qc: dict[str, object],
     add("  Complete-array recovery rates:")
     for label, key in (("chromosome", "chr_all"),
                        ("assembly_method", "by_method"),
-                       ("phasing", "by_phasing")):
+                       ("phasing", "by_phasing"),
+                       ("superpopulation (hifiasm-only)", "by_superpop")):
         parts = []
         for group, counts in qc[key].items():
             total = sum(counts.values())
@@ -1700,7 +1872,8 @@ def build_rq2_summary(rq2: dict[str, object], boundary: dict[str, object],
         total = counts["Length shift"] + counts["Canonical"]
         rate = 100 * counts["Length shift"] / total if total else 0.0
         add(f"  {chrom:<24s}{total:>8,}{counts['Length shift']:>9,}{rate:>8.1f}")
-    add("Length-shift rate by superpopulation (reliable units)")
+    add("Length-shift rate by superpopulation "
+        "(hifiasm-only, reliable units; unassigned excluded)")
     add("  superpop      units  shifted  rate%")
     for pop, counts in rq2["by_superpop"].items():
         total = counts["Length shift"] + counts["Canonical"]
@@ -1716,9 +1889,13 @@ def build_rq2_summary(rq2: dict[str, object], boundary: dict[str, object],
          "chi_square"),
         ("shift rate by chromosome (assigned only)",
          "shift_by_chromosome_assigned", "chi_square"),
+        ("shift rate by chromosome (assigned, hifiasm-only sensitivity)",
+         "shift_by_chromosome_assigned_hifiasm_only", "chi_square"),
         ("shift rate by assembly_method", "shift_by_assembly_method",
          "chi_square"),
         ("shift rate by phasing", "shift_by_phasing", "chi_square"),
+        ("shift rate by phasing (hifiasm-only sensitivity)",
+         "shift_by_phasing_hifiasm_only", "chi_square"),
         ("inverted arrays vs Complete/Truncated", "inversion_by_status",
          "fisher_exact"),
         ("inverted arrays by chromosome", "inversion_by_chromosome",
@@ -1765,7 +1942,8 @@ def build_rq2_summary(rq2: dict[str, object], boundary: dict[str, object],
             if row.get("analysis") == analysis
             and row.get("test") == "mann_whitney_u"
             and row.get("significant_bh") == "yes")
-        add(f"  {label} (entities with data = {_int(info['n_entities'])})")
+        add(f"  {label} (assigned entities = {_int(info['n_entities'])} "
+            f"of {_int(info['n_entities_total'])} with data)")
         add(f"    Kruskal-Wallis p = {_p(info.get('p'))}  "
             f"epsilon^2 = {_num(info.get('epsilon_sq'), 3)}  "
             f"BH-significant pairs = {n_sig}/10")
@@ -1827,6 +2005,19 @@ def build_rq2_summary(rq2: dict[str, object], boundary: dict[str, object],
     add("    and are kept as acrocentric_unassigned in every total;")
     add("  * inversions (66 units in 11 arrays) are too sparse for per-chromosome")
     add("    inference - chi-square cells fall below 5 expected counts;")
+    add("  * every superpopulation-stratified test is hifiasm-only: 4/5 verkko")
+    add("    individuals (8/10 haplotypes) are EUR and verkko has almost no")
+    add("    unplaced contigs, so pooling would bias EUR unit counts.  verkko")
+    add("    remains in cohort totals, assembler comparisons and chromosome/")
+    add("    intra-array analyses.  HG005 (2 hifiasm haplotypes, 1 individual)")
+    add("    is unassigned and excluded from the five-population tests;")
+    add("  * chromosome/QC chi-square rows are unit- or array-level and therefore")
+    add("    descriptive (units/arrays within a haplotype are not independent);")
+    add("    superpopulation shift inference uses one rate per individual or")
+    add("    haplotype, never pseudoreplicated unit counts;")
+    add("  * the 45S core and IGS are two components of the SAME unit, so the")
+    add("    Levene/Mann-Whitney p-values in that decomposition are descriptive")
+    add("    (the independence assumption is violated);")
     add("  * the length-shift rule is Stage 3's +/- 1 kb window around 44,838 bp.")
     return "\n".join(out)
 
@@ -1867,6 +2058,10 @@ def _self_test() -> int:
           (True, True))
     check("describe median", describe([1, 2, 3, 4])["median"], 2.5)
     check("describe empty n", describe([])["n"], 0)
+    scope_note = superpop_scope_note(452, 450, "haplotype")
+    check("superpop note total/assigned/unassigned",
+          all(token in scope_note for token in
+              ("n_total=452", "n_assigned=450", "n_unassigned=2")), True)
 
     base = {"sample_id": "S1", "superpopulation": "EUR",
             "population_abbreviation": "GBR", "phasing": "trio",
@@ -1992,6 +2187,9 @@ def _self_test() -> int:
     check("rate analysis groups",
           (rate_res["groups"]["EUR"], rate_res["groups"]["AFR"]),
           ([1 / 3], [1.0]))
+    check("rate analysis assigned entity counts",
+          (rate_res["n_entities_total"], rate_res["n_entities_assigned"]),
+          (2, 2))
 
     hom_rows = []
     for i, (n1, n2, phasing, method) in enumerate((

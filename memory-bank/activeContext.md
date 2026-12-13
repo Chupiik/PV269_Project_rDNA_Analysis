@@ -1,6 +1,6 @@
 # Active Context — Where we are RIGHT NOW
 
-> Last updated: **2026-12-12** (Stage 4 statistics **revised** — array-position artifact removed, hifiasm-stratified CNV tests, pseudoreplication-free SV rate tests, 45S/IGS decomposition, homologue/sex/sensitivity analyses; **Snakemake workflow added** (`Snakefile`, `config/snakemake.yaml`, `profiles/metacentrum/`) with a verified 0-job dry run; **portability fix**: all workflow paths now anchor at `workflow.basedir`, verified from a fresh `/tmp` clone. Nothing is waiting for a cluster job.)
+> Last updated: **2026-12-13** (Stage 4 **audited**: every superpopulation analysis is now **hifiasm-only primary** (450 assigned haplotypes / 225 individuals; HG005's 2 haplotypes / 1 individual unassigned), while verkko stays in cohort totals, assembler comparisons and chromosome/intra-array analyses; a runtime guard now refuses to mix `next_start` with the `end_minus_start` last-unit estimator; **PBS profile fixed**: SGE `-cwd` removed, `scripts/qsub_retry.sh` added, `logs/` auto-created, 1 job/s + 1 status check/s throttling, `restart-times: 3`; stats self-test 38/38, figure self-test 19/19, full 462+462 DAG dry-run clean. Nothing is waiting for a cluster job.)
 
 ## 1. Current state (one paragraph)
 **All four stages are finished.** Stage 2 produced **50,895 RDNA units** (50,829 `+` / 66 `-`) for
@@ -8,15 +8,17 @@
 tasks** into `results/tables/array_qc.tsv` (**13,523 tandem arrays: 568 `Complete` / 12,955
 `Truncated`**, 2,148 assigned to chr13/14/15/21/22 and 11,375 `acrocentric_unassigned`) and
 `results/tables/cnv_summary.tsv` (19,254 rows). **Stage 4A** (`src/stats_profile.py`) reuses those
-columns verbatim and writes `stats_cnv.tsv` (154 rows), `stats_sv.tsv` (125 rows) and a readable
-`stage4_summary.txt`; **Stage 4B** (`src/plot_figures.py`) draws Figures A/B/C (300 dpi PNG + vector
+columns verbatim and writes `stats_cnv.tsv` (137 rows), `stats_sv.tsv` (135 rows) and a readable
+`stage4_summary.txt` (hifiasm-only primary superpopulation tests, with explicit
+`n_total`/`n_assigned`/`n_unassigned` provenance); **Stage 4B** (`src/plot_figures.py`) draws Figures A/B/C (300 dpi PNG + vector
 PDF) plus three `andro -p ref` dotplots. Headline numbers: **110.2 mean haploid / 220.3 mean diploid
 copies** (median 109 / 215, range 5–259 / 15–445), **7.6 haploid Complete-only** (lower bound),
 **34.4 % of reliable units are length-shifted** (13,245 contractions < 43,838 bp, 4,281 expansions
 > 45,838 bp), **66 units in 11 arrays sit on the `-` strand and every one of those arrays is fully
-inverted**. Pooled superpopulation copy number is not significant (p = 0.094 / 0.288), but the
-**hifiasm-only** tests are (haploid p = 0.0014, diploid p = 0.028) — verkko's 10 collapsed
-haplotypes (8 in EUR) had masked it. The old "boundary enrichment" was a **length-estimator
+inverted**. Superpopulation tests are now **hifiasm-only by default** (450 assigned
+haplotypes / 225 individuals): haploid p = 0.0014, diploid p = 0.0280. The 10
+verkko haplotypes (8 in EUR) are no longer pooled into those tests — their
+collapsed arrays and lack of unplaced contigs had depressed EUR unit counts. The old "boundary enrichment" was a **length-estimator
 artifact**: `first_unit` and `interior_unit` both use `next_start` (23.6 % vs 23.6 %, Fisher OR 1.002,
 p = 0.945), while `last_unit` uses `end - start` (65.2 %) and is now reported separately. Homologue
 CNV is correlated (Spearman rho = 0.567, p = 4.4e-21); IGS carries **672.6×** the 45S variance.
@@ -40,7 +42,7 @@ CNV is correlated (Spearman rho = 0.567, p = 4.4e-21); IGS carries **672.6×** t
 | haploid total CNV, mean / median (n=462) | 110.2 / 109 (q1–q3 87–133, range 5–259) |
 | diploid total CNV, mean / median (n=231) | 220.3 / 215 (q1–q3 181.5–258, range 15–445) |
 | Complete-only CNV, haploid → diploid | 7.6 → 15.2 (median 5 → 12) |
-| CNV vs superpopulation (haploid / diploid) | KW p = 0.094 / 0.288, **0/10** pairs BH-significant |
+| CNV vs superpopulation, hifiasm-only (haploid / diploid) | KW p = 0.0014 / 0.0280, 4/10 and 1/10 pairs BH-significant; N = 450 / 225 assigned (452 / 226 total) |
 | Complete-array CNV vs chromosome (per array) | KW p = 0.977 (no chromosome is intrinsically bigger) |
 | Complete CNV per haplotype-chromosome, zeros included | KW p = 3.3e-07, 4/10 pairs significant; **every** assigned chromosome < chr22 (Cliff δ ≈ −0.15) |
 | Complete CNV per haplotype-chromosome, ≥1 Complete array | KW p = **0.92** → chr22 is not a bigger array set, it is **recovered more often** (34.7 % vs 20.1–24.5 %) |
@@ -52,13 +54,13 @@ CNV is correlated (Spearman rho = 0.567, p = 4.4e-21); IGS carries **672.6×** t
 | canonical units | 33,358 (median 44,850 bp) |
 | inversions | **66 units, 11 arrays, 0 mixed-strand arrays** (all 11 fully inverted) |
 | shift rate by chromosome (assigned) | 24.3–29.1 % (chr14 lowest, chr13 highest); chi2 p = 2.8e-04 |
-| shift rate by superpopulation | AFR 28.9 % → SAS 40.3 %; chi2 p = 3.6e-91 (V = 0.09) |
+| shift rate by superpopulation | hifiasm-only per-entity rates: individual KW p = 1.71e-09 (N = 225), haplotype p = 2.89e-14 (N = 450); unit-level table is descriptive only |
 | shift rate by `phasing` | chi2 p = 6.4e-31 (trio lower than hic) |
 | inverted arrays vs QC status | 5/568 Complete vs 6/12,955 Truncated, Fisher **OR 19.2**, p = 4.8e-05 |
 | array position (3 separate groups) | first 2,342/9,917 (23.6 %), interior 6,474/27,455 (23.6 %), **last 6,464/9,908 (65.2 %, `end_minus_start` artifact)** |
 | first vs interior (same `next_start` estimator) | Fisher OR 1.002, p = 0.945; MWU on \|Δ\| Cliff δ = 0.007, p = 0.280 — **no boundary effect** |
-| hifiasm-only CNV by superpopulation | haploid KW p = 0.0014 (4/10 BH pairs), diploid p = 0.028 (AMR vs EUR q = 0.021) |
-| per-individual / per-haplotype shift rate by superpopulation | KW p = 1.4e-09 / 3.4e-14 (N = 231 / 462); Complete-arrays-only p = 2.7e-04 / 2.1e-05 |
+| hifiasm-only Complete-only CNV by superpopulation | haploid KW p = 0.0926 (0/10 BH pairs), N = 450 assigned |
+| per-individual / per-haplotype shift rate by superpopulation | KW p = 1.71e-09 / 2.89e-14 (N = 225 / 450 assigned); Complete-arrays-only p = 3.80e-04 / 2.17e-05 (N = 198 / 306) |
 | 45S core vs IGS | median 13,354 vs 31,397 bp; SD 280.5 vs 7,274.7; Levene p < 1e-300, variance ratio **672.6×** |
 | homologue CNV (hap1 vs hap2) | Spearman ρ = 0.567 (N = 231), hifiasm-only ρ = 0.538 (N = 226); trio pat/mat Wilcoxon p = 0.163, hic hap1/hap2 p = 1.7e-04 |
 | biological sex (diploid CNV) | female n = 116 mean 224.6 vs male n = 115 mean 216.0; MWU p = 0.475 |
@@ -68,7 +70,7 @@ CNV is correlated (Spearman rho = 0.567, p = 4.4e-21); IGS carries **672.6×** t
 | File | Content |
 |---|---|
 | `figA_assembly_qc.{png,pdf}` | (a) stacked Complete/Truncated proportions per chromosome + unassigned (counts + % on bars); (b) Complete recovery by `assembly_method` and `phasing` with Wilson 95 % CI |
-| `figB_cnv_distributions.{png,pdf}` | violins + inner boxplots: haploid CNV by superpopulation, diploid CNV by superpopulation, Complete-array CNV by chromosome (`n=` in tick labels, KW p in titles) |
+| `figB_cnv_distributions.{png,pdf}` | violins + inner boxplots: hifiasm-only haploid/diploid CNV by superpopulation (N = 450 / 225 assigned, 452 / 226 total, HG005 unassigned noted) + all-assembler Complete-array CNV by chromosome (`n=` in tick labels, KW p in titles) |
 | `figC_intra_array_waterfall.{png,pdf}` | (a) 568-row unit-class waterfall (Canonical / Length shift / Inversion / Unreliable) sorted shortest → longest + span strip; (b) unit-length distribution around 44,838 bp (log-y counts per 250 bp bin + KDE) |
 | `dotplots/figD1_canonical.png` | `HG02559_hap1` chr13 `CM088240.1:2907171-3039208` (132 kb, 3 canonical `+` units) |
 | `dotplots/figD2_length_shift.png` | `HG02392_hap2` chr14 `CM099895.1:2861592-3062490` (201 kb, 5/5 length-shifted) |
@@ -132,10 +134,11 @@ arrays the classification is meant to expose, not a bug.
 | D22 | Only **one published panel per exemplar array** (the unit with the largest \|Δ\|; all panels stay in `tmp/dotplots/panels/`) | Slide 6 needs 3 dotplots, not 19; `dotplots.tsv` records which unit each PNG shows |
 | D23 | Array-position analysis uses **three groups** (`first_unit`, `interior_unit`, `last_unit`), never a pooled "boundary" | first + interior share `next_start`; last uses `end - start`, whose 65.2 % shift rate is an estimator artifact (first vs interior OR 1.002, p = 0.945) |
 | D24 | Superpopulation SV inference uses **per-individual / per-haplotype shift rates**, not unit-level chi-square | units within a haplotype are pseudoreplicated; unit-level counts stay descriptive only, and Complete-arrays-only rates are reported alongside |
-| D25 | CNV superpopulation tests are **stratified to hifiasm** in addition to the pooled cohort | verkko's 10 haplotypes average 14.6 copies (bubble collapse) and 8/10 are EUR; hifiasm-only tests reveal the masked signal (haploid p = 0.0014) |
+| D25 | **Every superpopulation-stratified analysis is hifiasm-only primary** (CNV, QC rates, length-shift rates); no pooled-plus-secondary duplicate is reported | 4/5 verkko individuals (8/10 haplotypes) are EUR and have almost no unplaced contigs, which depressed EUR unit counts; N = 450 assigned haplotypes / 225 individuals, with HG005's 2 unassigned haplotypes / 1 individual explicit in `n_total` vs `n_a` |
 | D26 | Snakemake reads the 462 tags **at parse time** from `batch_tasks.tsv` (two-step bootstrap) | Snakemake 6.15/7.32 on this cluster did not re-evaluate checkpoint-dependent input functions reliably; a `--until build_batch_tasks` bootstrap is explicit and robust |
 | D27 | Snakemake completion inputs are `ancient()` | the 462 Stage 2 + 462 Stage 3 jobs are already done; only missing markers trigger work, so a dry run schedules **0** heavy jobs |
-| D28 | Snakemake paths are anchored at `workflow.basedir`, never a hard-coded `project_root` | a fresh `git clone` writes to its own `results/`/`logs/`; the PBS profile uses `-o {PROJECT}/logs`; external read-only data and tool installs remain absolute |
+| D28 | Snakemake paths are anchored at `workflow.basedir`, never a hard-coded `project_root` | a fresh `git clone` writes to its own `results/`/`logs/`; the PBS profile uses `-o {PROJECT}/logs/`; external read-only data and tool installs remain absolute |
+| D29 | PBS submission goes through `scripts/qsub_retry.sh`, never SGE `-cwd` | PBS Pro rejects `-cwd`; the wrapper creates `logs/` and retries transient Kerberos/PBS failures, while `max-jobs-per-second: 1`, `max-status-checks-per-second: 1` and `restart-times: 3` prevent submission bursts and retry failed jobs |
 
 ## 3. Open questions / risks
 | # | Item | Impact | Mitigation |

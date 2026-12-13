@@ -18,19 +18,29 @@
 # Snakefile being executed).  It is expanded by Snakemake when formatting the
 # cluster command, so PBS stdout/stderr lands in the *current checkout's* logs/
 # even when this profile is used from a fresh clone.
+#
+# PBS Pro has no SGE `-cwd` option (it is invalid and makes qsub fail), so the
+# working directory is inherited from Snakemake's `cd {PROJECT}` instead.  The
+# `mkdir -p {PROJECT}/logs` and scripts/qsub_retry.sh wrapper make submission
+# robust: missing log dirs and transient Kerberos/PBS auth/network drops must
+# not abort a 462-job DAG.
 # =============================================================================
 cluster: >-
-  qsub -V -cwd
+  mkdir -p {PROJECT}/logs && {PROJECT}/scripts/qsub_retry.sh -V
   -j oe
-  -o {PROJECT}/logs
+  -o {PROJECT}/logs/
   -l select=1:ncpus={threads}:mem={resources.mem_mb}mb:scratch_local={resources.scratch_mb}mb
   -l walltime={resources.walltime}
 
-# Conservative concurrent-submission cap (Stage 3 is 24 GB/job; the historical
-# PBS arrays used %30 for Stage 2 and %20 for Stage 3).  Raise on the command
-# line with `--jobs N` if the queue allows it.
-jobs: 20
+# Concurrency cap plus submission/status-check throttling.  The reference
+# profile used 0.1/s; 1/s is the requested rate and still avoids qsub bursts.
+# `restart-times` retries jobs whose *execution* failed; qsub_retry.sh handles
+# failures at *submission* time.
+jobs: 100
 local-cores: 1
 latency-wait: 60
 rerun-incomplete: true
 printshellcmds: true
+max-jobs-per-second: 1
+max-status-checks-per-second: 1
+restart-times: 3

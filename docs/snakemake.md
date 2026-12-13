@@ -138,19 +138,26 @@ Snakemake expands the 462 per-tag jobs, all under the clone's `results/`.
 `profiles/metacentrum/config.yaml` submits non-local rules with:
 
 ```bash
-qsub -V -cwd -j oe \
-  -o {PROJECT}/logs \
+mkdir -p {PROJECT}/logs && {PROJECT}/scripts/qsub_retry.sh -V -j oe \
+  -o {PROJECT}/logs/ \
   -l select=1:ncpus={threads}:mem={resources.mem_mb}mb:scratch_local={resources.scratch_mb}mb \
   -l walltime={resources.walltime}
 ```
 
 `{PROJECT}` is the Snakefile global `Path(workflow.basedir).resolve()`, so the
 PBS catch-all log is written to the current checkout's `logs/` (a clone never
-writes into the original workspace).  Resources come from
-`config/snakemake.yaml` (Stage 2: 2 CPU / 8 GB / 8 GB scratch / 2 h; Stage 3:
-4 CPU / 24 GB / 10 GB scratch / 2 h).  `jobs: 20` is a conservative submission
-cap; override with `--jobs N`.  Stage 1, `parse_bed`, `merge_qc` and both
-Stage 4 rules are `localrules`.
+writes into the original workspace).  The SGE-only `-cwd` flag is **not** used
+(PBS Pro rejects it); Snakemake already does `cd {PROJECT}` before invoking the
+cluster command.  `qsub_retry.sh` creates the `-o` directory and retries
+transient Kerberos/GSS/PBS connection failures with exponential backoff, while
+Snakemake's `restart-times: 3` retries jobs that fail during execution.
+
+Resources come from `config/snakemake.yaml` (Stage 2: 2 CPU / 8 GB / 8 GB
+scratch / 2 h; Stage 3: 4 CPU / 24 GB / 10 GB scratch / 2 h).  Submission is
+throttled to `max-jobs-per-second: 1` and
+`max-status-checks-per-second: 1`; `jobs: 100` is the concurrency cap (override
+with `--jobs N`).  Stage 1, `parse_bed`, `merge_qc` and both Stage 4 rules are
+`localrules`.
 
 Per-rule logs land in `logs/snakemake/` (`annotate_rdna/<tag>.log`,
 `map_and_qc/<tag>.log`, `stats_profile.log`, `plot_figures.log`, ...).
