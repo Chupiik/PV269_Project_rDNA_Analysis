@@ -1,0 +1,14 @@
+Adjacent pairs: 37374; switches: 2
+Same-strand filters: {'pass': 35085, 'split': 1422, 'ambiguous_bases': 503, 'low_identity': 318, 'unspanned': 40, 'invalid_bounds': 4}
+all >= 50 bp: 31892/35085 spacers; events {'D': 29765, 'I': 36963}
+all >= 1000 bp: 6348/35085 spacers; events {'D': 3383, 'I': 3303}
+Complete >= 50 bp: 1600/1724 spacers; events {'D': 1512, 'I': 1847}
+Complete >= 1000 bp: 319/1724 spacers; events {'D': 210, 'I': 124}
+Truncated >= 50 bp: 30292/33361 spacers; events {'I': 35116, 'D': 28253}
+Truncated >= 1000 bp: 6029/33361 spacers; events {'I': 3179, 'D': 3173}
+minimap2 2.31-r1302
+samtools 1.24+htslib-1.24
+units_master.tsv sha256 cef054821f02d6909668aadc5477a42c3d7e106198fffa1ee1e3f6369e55bdf7
+batch_tasks.tsv sha256 fab6a4f59f619962f4c52beb06d6250477ecba4862b884fe72106268f08bf697
+array_qc.tsv sha256 72d8c4ba875982e836605af7449ad663897db93a214b1248f66659b524c9ca0e
+KY962518-ROT.fa sha256 9223429b8499582253bbb197c159ea96409be11c2c10d4dc79ff141910591a77

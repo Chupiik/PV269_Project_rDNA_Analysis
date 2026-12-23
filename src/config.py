@@ -32,7 +32,10 @@ TMP_DIR = PROJECT_DIR / "tmp"
 # --------------------------------------------------------------------------- #
 # External (READ-ONLY) data
 # --------------------------------------------------------------------------- #
-DATA_DIR = Path("/storage/brno2/home/patrik-chupac/diploma/data")
+#: Override with the DATA_DIR environment variable (absolute path).
+DATA_DIR = Path(
+    os.environ.get("DATA_DIR") or "/storage/brno2/home/patrik-chupac/diploma/data"
+)
 ASSEMBLY_DIR = DATA_DIR / "assembly"
 METADATA_DIR = DATA_DIR / "metadata"
 
@@ -136,16 +139,12 @@ SAMTOOLS_BIN = _resolve_tool(
 BEDTOOLS_BIN = _resolve_tool("BEDTOOLS_BIN", [], "bedtools")
 
 #: Reference bundled with andro (44,838 bp), located inside the venv.
-ANDRO_REFERENCE = (
-    PROJECT_DIR
-    / ".envs"
-    / "andro"
-    / "lib"
-    / "python3.14"
-    / "site-packages"
-    / "andro"
-    / "ref"
-    / "KY962518-ROT.fa"
+#: Any Python 3 version of the venv is accepted; 3.14 is the tested default.
+_ANDRO_LIB = PROJECT_DIR / ".envs" / "andro" / "lib"
+_REFERENCE_IN_LIB = Path("site-packages") / "andro" / "ref" / "KY962518-ROT.fa"
+ANDRO_REFERENCE = next(
+    iter(sorted(_ANDRO_LIB.glob(f"python3.*/{_REFERENCE_IN_LIB}"))),
+    _ANDRO_LIB / "python3.14" / _REFERENCE_IN_LIB,
 )
 
 # --------------------------------------------------------------------------- #

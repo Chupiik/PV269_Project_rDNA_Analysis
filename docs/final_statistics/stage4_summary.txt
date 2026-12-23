@@ -1,0 +1,114 @@
+Human 45S rDNA | Assembly-derived copy counts
+QC method: independent_flanks_v3
+Task tags: 462
+Arrays: 13,521   {'Complete': 345, 'Truncated': 13176}
+Complete means both flanks passed QC. Internal collapse remains possible.
+Missing chromosome assignments are unknown. Complete-only counts measure recovery.
+
+Chromosome confidence: {'anchored': 646, 'unresolved': 12540, 'tentative': 335}
+Among Complete: {'anchored': 22, 'unresolved': 283, 'tentative': 40}
+Primary chromosome labels require compatible q-arm evidence.
+Exploratory paired results average within-haplotype differences per person.
+The with_candidates analysis also uses tentative contig/array agreement.
+Sparse diploid chromosome pairs are insufficient for cohort inference.
+
+haplotype: n=462, median=109, range=5–259
+diploid: n=231, median=215, range=15–445
+Superpopulation (hifiasm only, unassigned excluded)
+  AFR  individuals=69  median diploid=217
+  AMR  individuals=44  median diploid=202
+  EAS  individuals=50  median diploid=218
+  EUR  individuals=26  median diploid=254.5
+  SAS  individuals=36  median diploid=212.5
+Excluded hifiasm individuals: 1
+Chromosome | arrays | Complete | assigned units
+  chr13  95  1  621
+  chr14  92  10  517
+  chr15  204  0  1117
+  chr21  70  2  401
+  chr22  185  9  1062
+  acrocentric_unassigned  12875  323  47177
+
+Length shifts: 17,524/50,880 reliable units (34.44%), 15 excluded
+Reverse-oriented units: 66 in 11 arrays
+Mixed-strand candidates: 2. Orientation alone cannot establish inversion.
+Position counts (last units use a different length estimator)
+  first_unit  {'Length shift': 2342, 'Canonical': 7573}
+  interior_unit  {'Length shift': 6474, 'Canonical': 20981}
+  last_unit  {'Length shift': 6463, 'Canonical': 3444}
+
+Primary population comparisons use individuals. Chromosome tests use paired individuals.
+Wilcoxon effects are median differences (first minus second). BH within comparison families.
+Assembly correlations are exploratory. Quality and ascertainment can confound associations.
+Other unit and array statistics in the TSVs are descriptive due to repeated observations.
+  cnv_superpopulation  diploid_total_cnv superpopulation all  kruskal_wallis  n_a=225 p_value=0.02803 effect=0.0311
+  cnv_superpopulation  diploid_total_cnv superpopulation AFR AMR mann_whitney_u  n_a=69 n_b=44 p_value=0.0482 p_adj_bh=0.1205 effect=0.2213
+  cnv_superpopulation  diploid_total_cnv superpopulation AFR EAS mann_whitney_u  n_a=69 n_b=50 p_value=0.3905 p_adj_bh=0.4338 effect=0.09275
+  cnv_superpopulation  diploid_total_cnv superpopulation AFR EUR mann_whitney_u  n_a=69 n_b=26 p_value=0.1195 p_adj_bh=0.239 effect=-0.2085
+  cnv_superpopulation  diploid_total_cnv superpopulation AFR SAS mann_whitney_u  n_a=69 n_b=36 p_value=0.3226 p_adj_bh=0.4338 effect=0.1184
+  cnv_superpopulation  diploid_total_cnv superpopulation AMR EAS mann_whitney_u  n_a=44 n_b=50 p_value=0.2922 p_adj_bh=0.4338 effect=-0.1268
+  cnv_superpopulation  diploid_total_cnv superpopulation AMR EUR mann_whitney_u  n_a=44 n_b=26 p_value=0.002059 p_adj_bh=0.02059 effect=-0.4441
+  cnv_superpopulation  diploid_total_cnv superpopulation AMR SAS mann_whitney_u  n_a=44 n_b=36 p_value=0.3893 p_adj_bh=0.4338 effect=-0.113
+  cnv_superpopulation  diploid_total_cnv superpopulation EAS EUR mann_whitney_u  n_a=50 n_b=26 p_value=0.02735 p_adj_bh=0.09117 effect=-0.3108
+  cnv_superpopulation  diploid_total_cnv superpopulation EAS SAS mann_whitney_u  n_a=50 n_b=36 p_value=0.7593 p_adj_bh=0.7593 effect=0.03944
+  cnv_superpopulation  diploid_total_cnv superpopulation EUR SAS mann_whitney_u  n_a=26 n_b=36 p_value=0.01753 p_adj_bh=0.08766 effect=0.3568
+  cnv_by_sex  diploid_total_cnv sex female male mann_whitney_u  n_a=116 n_b=115 p_value=0.4753 effect=0.05442
+  homolog_cnv_correlation  haploid_total_cnv cohort_subset all_individuals hap1_vs_hap2 spearman  n_a=231 n_b=231 p_value=4.352e-21 effect=0.5675
+  homolog_cnv_correlation  haploid_total_cnv cohort_subset hifiasm_only hap1_vs_hap2 spearman  n_a=226 n_b=226 p_value=2.299e-18 effect=0.5381
+  homolog_cnv_wilcoxon  haploid_total_cnv phasing pat(hap1) mat(hap2) wilcoxon_signed_rank  n_a=127 n_b=127 p_value=0.1632 effect=0.1426
+  homolog_cnv_wilcoxon  haploid_total_cnv phasing hap1 hap2 wilcoxon_signed_rank  n_a=104 n_b=104 p_value=0.0001659 effect=0.4274
+  chr13  sd=7.537;q1=10.75;q3=17.25;min=8;max=29;observed_haplotypes=85;missing_haplotypes=377;both_haplotypes_required
+  chr14  sd=6.617;q1=6.75;q3=15;min=4;max=25;observed_haplotypes=88;missing_haplotypes=374;both_haplotypes_required
+  chr15  sd=5.355;q1=7;q3=13.25;min=2;max=21;observed_haplotypes=193;missing_haplotypes=269;both_haplotypes_required
+  chr21  sd=4.231;q1=6.25;q3=11.75;min=5;max=16;observed_haplotypes=69;missing_haplotypes=393;both_haplotypes_required
+  chr22  sd=8.168;q1=8.75;q3=17;min=5;max=38;observed_haplotypes=160;missing_haplotypes=302;both_haplotypes_required
+  paired_chromosomes  assigned_cnv chr chr13 chr14 wilcoxon_signed_rank  n_a=1 p_value=1 p_adj_bh=1 effect=3
+  paired_chromosomes  assigned_cnv chr chr13 chr22 wilcoxon_signed_rank  n_a=1 p_value=1 p_adj_bh=1 effect=-9
+  paired_chromosomes  assigned_cnv chr chr14 chr15 wilcoxon_signed_rank  n_a=1 p_value=1 p_adj_bh=1 effect=-8
+  paired_chromosomes  assigned_cnv chr chr14 chr22 wilcoxon_signed_rank  n_a=2 p_value=0.5 p_adj_bh=1 effect=-21
+  paired_chromosomes  assigned_cnv chr chr15 chr21 wilcoxon_signed_rank  n_a=1 p_value=1 p_adj_bh=1 effect=0
+  paired_chromosomes  assigned_cnv chr chr15 chr22 wilcoxon_signed_rank  n_a=6 p_value=1 p_adj_bh=1 effect=0
+  paired_chromosomes  assigned_cnv chr chr21 chr22 wilcoxon_signed_rank  n_a=2 p_value=0.5 p_adj_bh=1 effect=-6.5
+  matched_haplotypes_anchored  mean_haplotype_difference chr chr13 chr14 wilcoxon_signed_rank  n_a=14 p_value=0.6601 p_adj_bh=0.8251 effect=1
+  matched_haplotypes_anchored  mean_haplotype_difference chr chr13 chr15 wilcoxon_signed_rank  n_a=33 p_value=0.4389 p_adj_bh=0.7501 effect=0
+  matched_haplotypes_anchored  mean_haplotype_difference chr chr13 chr21 wilcoxon_signed_rank  n_a=6 p_value=0.0625 p_adj_bh=0.625 effect=1.5
+  matched_haplotypes_anchored  mean_haplotype_difference chr chr13 chr22 wilcoxon_signed_rank  n_a=24 p_value=0.831 p_adj_bh=0.8578 effect=-0.5
+  matched_haplotypes_anchored  mean_haplotype_difference chr chr14 chr15 wilcoxon_signed_rank  n_a=34 p_value=0.8578 p_adj_bh=0.8578 effect=0.5
+  matched_haplotypes_anchored  mean_haplotype_difference chr chr14 chr21 wilcoxon_signed_rank  n_a=8 p_value=0.3125 p_adj_bh=0.7501 effect=-1
+  matched_haplotypes_anchored  mean_haplotype_difference chr chr14 chr22 wilcoxon_signed_rank  n_a=26 p_value=0.5251 p_adj_bh=0.7501 effect=0
+  matched_haplotypes_anchored  mean_haplotype_difference chr chr15 chr21 wilcoxon_signed_rank  n_a=31 p_value=0.3677 p_adj_bh=0.7501 effect=1
+  matched_haplotypes_anchored  mean_haplotype_difference chr chr15 chr22 wilcoxon_signed_rank  n_a=63 p_value=0.5243 p_adj_bh=0.7501 effect=-1
+  matched_haplotypes_anchored  mean_haplotype_difference chr chr21 chr22 wilcoxon_signed_rank  n_a=25 p_value=0.2467 p_adj_bh=0.7501 effect=-3
+  matched_haplotypes_with_candidates  mean_haplotype_difference chr chr13 chr14 wilcoxon_signed_rank  n_a=56 p_value=0.5533 p_adj_bh=0.7904 effect=0
+  matched_haplotypes_with_candidates  mean_haplotype_difference chr chr13 chr15 wilcoxon_signed_rank  n_a=67 p_value=0.4859 p_adj_bh=0.7904 effect=0
+  matched_haplotypes_with_candidates  mean_haplotype_difference chr chr13 chr21 wilcoxon_signed_rank  n_a=41 p_value=0.07353 p_adj_bh=0.3028 effect=1.5
+  matched_haplotypes_with_candidates  mean_haplotype_difference chr chr13 chr22 wilcoxon_signed_rank  n_a=57 p_value=0.7938 p_adj_bh=0.882 effect=0
+  matched_haplotypes_with_candidates  mean_haplotype_difference chr chr14 chr15 wilcoxon_signed_rank  n_a=77 p_value=0.9872 p_adj_bh=0.9872 effect=0
+  matched_haplotypes_with_candidates  mean_haplotype_difference chr chr14 chr21 wilcoxon_signed_rank  n_a=51 p_value=0.3493 p_adj_bh=0.6987 effect=-1
+  matched_haplotypes_with_candidates  mean_haplotype_difference chr chr14 chr22 wilcoxon_signed_rank  n_a=68 p_value=0.04143 p_adj_bh=0.3028 effect=-0.5
+  matched_haplotypes_with_candidates  mean_haplotype_difference chr chr15 chr21 wilcoxon_signed_rank  n_a=66 p_value=0.7683 p_adj_bh=0.882 effect=-0.25
+  matched_haplotypes_with_candidates  mean_haplotype_difference chr chr15 chr22 wilcoxon_signed_rank  n_a=90 p_value=0.09083 p_adj_bh=0.3028 effect=-1
+  matched_haplotypes_with_candidates  mean_haplotype_difference chr chr21 chr22 wilcoxon_signed_rank  n_a=57 p_value=0.2525 p_adj_bh=0.6312 effect=-1
+  diploid_total_cnv hic n=100 median=250
+  diploid_total_cnv trio n=126 median=198.5
+  assembly_sensitivity  diploid_total_cnv assembly_contigs   spearman  n_a=226 p_value=0.04866 effect=0.1313
+  assembly_sensitivity  diploid_total_cnv repeat_contigs   spearman  n_a=226 p_value=2.758e-16 effect=0.5088
+  assembly_sensitivity  diploid_total_cnv unassigned_unit_fraction   spearman  n_a=226 p_value=0.01506 effect=0.1615
+  assembly_sensitivity  diploid_total_cnv complete_array_fraction   spearman  n_a=226 p_value=2.875e-07 effect=-0.3334
+  individual_shift_rate AFR n=69 median=0.3007
+  individual_shift_rate AMR n=44 median=0.3615
+  individual_shift_rate EAS n=50 median=0.3297
+  individual_shift_rate EUR n=26 median=0.3981
+  individual_shift_rate SAS n=36 median=0.4094
+  shift_rate_superpopulation_per_individual  individual_shift_rate superpopulation all  kruskal_wallis  n_a=225 p_value=1.654e-09 effect=0.1938
+  shift_rate_superpopulation_per_individual  individual_shift_rate superpopulation AFR AMR mann_whitney_u  n_a=69 n_b=44 p_value=5.162e-05 p_adj_bh=0.0001721 effect=-0.4532
+  shift_rate_superpopulation_per_individual  individual_shift_rate superpopulation AFR EAS mann_whitney_u  n_a=69 n_b=50 p_value=0.01347 p_adj_bh=0.01924 effect=-0.2664
+  shift_rate_superpopulation_per_individual  individual_shift_rate superpopulation AFR EUR mann_whitney_u  n_a=69 n_b=26 p_value=8.135e-06 p_adj_bh=4.067e-05 effect=-0.5964
+  shift_rate_superpopulation_per_individual  individual_shift_rate superpopulation AFR SAS mann_whitney_u  n_a=69 n_b=36 p_value=2.41e-08 p_adj_bh=2.41e-07 effect=-0.6659
+  shift_rate_superpopulation_per_individual  individual_shift_rate superpopulation AMR EAS mann_whitney_u  n_a=44 n_b=50 p_value=0.115 p_adj_bh=0.1278 effect=0.1895
+  shift_rate_superpopulation_per_individual  individual_shift_rate superpopulation AMR EUR mann_whitney_u  n_a=44 n_b=26 p_value=0.09229 p_adj_bh=0.1154 effect=-0.243
+  shift_rate_superpopulation_per_individual  individual_shift_rate superpopulation AMR SAS mann_whitney_u  n_a=44 n_b=36 p_value=0.009414 p_adj_bh=0.01569 effect=-0.3396
+  shift_rate_superpopulation_per_individual  individual_shift_rate superpopulation EAS EUR mann_whitney_u  n_a=50 n_b=26 p_value=0.005151 p_adj_bh=0.0103 effect=-0.3938
+  shift_rate_superpopulation_per_individual  individual_shift_rate superpopulation EAS SAS mann_whitney_u  n_a=50 n_b=36 p_value=0.0001889 p_adj_bh=0.0004721 effect=-0.4744
+  shift_rate_superpopulation_per_individual  individual_shift_rate superpopulation EUR SAS mann_whitney_u  n_a=26 n_b=36 p_value=0.7591 p_adj_bh=0.7591 effect=-0.04701
+  IGS/core variance ratio (descriptive): 672.5

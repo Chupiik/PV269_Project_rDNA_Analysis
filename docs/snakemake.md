@@ -27,11 +27,12 @@ python3 -m venv .envs/snakemake
 not at the author's checkout.  Clone the repository anywhere and run the
 commands below from that clone's top level; `results/`, `logs/` and `tmp/` are
 resolved inside the clone.  External tool installations and the read-only data
-directory remain absolute. Another user must change `DATA_DIR` and the conda
-paths in `src/config.py`, and `python_bin` in `config/snakemake.yaml`.
+directory remain absolute. Another user must set the environment variables
+`DATA_DIR`, `MINIMAP2_BIN` and `SAMTOOLS_BIN`, and change `python_bin` in
+`config/snakemake.yaml`.
 
 **Before any Snakemake command, including a dry run:** `.envs/andro` must exist
-and be built with Python 3.14. It supplies the `KY962518-ROT` reference, which
+before the workflow is parsed. It supplies the `KY962518-ROT` reference, which
 is an input of the workflow. See the setup section of the [README](../README.md).
 
 The exact binary/module paths are also recorded in `config/snakemake.yaml`

@@ -92,8 +92,7 @@ source .envs/analysis/bin/activate
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 ```
 
-Python 3.14 is required for `.envs/andro` because `src/config.py` looks for the
-reference under `lib/python3.14`. If Snakemake is not installed, see the
+The pinned versions were tested with Python 3.14 only. If Snakemake is not installed, see the
 [workflow guide](docs/snakemake.md).
 
 ### 2. Run the tests
@@ -125,7 +124,7 @@ The committed paths point to the author's MetaCentrum account. Change these:
 
 | Setting | File | Set it to |
 |---|---|---|
-| `DATA_DIR` | `src/config.py` | your data directory |
+| `DATA_DIR` | environment variable (`export DATA_DIR=...`) | absolute path of your data directory |
 | `python_bin` | `config/snakemake.yaml` | absolute path of `.envs/analysis/bin/python` |
 | `MINIMAP2_BIN`, `SAMTOOLS_BIN` | environment variables | absolute paths of the two tools |
 
@@ -169,6 +168,10 @@ python -m src.structural
 | `results/figures/` | Assembly QC, copy-number and unit-length figures (PNG and PDF) |
 | `results/structural/` | Spacer insertions and deletions, orientation changes, figures and `summary.txt` |
 
+The final statistics and summaries are also committed in
+[docs/final_statistics/](docs/final_statistics/), so the numbers above can be checked without
+running the pipeline.
+
 ## Repository layout
 
 ```
@@ -178,7 +181,7 @@ profiles/        PBS submission profile
 src/             Python analysis code
 scripts/         cluster job scripts, setup checks and diagnostics
 tests/           unit tests
-docs/            methods, workflow guide and README figure
+docs/            methods, workflow guide, README figure and final statistics
 presentation/    project slides
 results/         generated outputs (not in the repository)
 ```
