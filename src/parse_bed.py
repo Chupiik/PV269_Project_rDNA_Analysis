@@ -16,7 +16,7 @@ Output
 ``results/tables/units_master.tsv`` -- one row per repeat unit, with
 
 * full-contig 0-based coordinates (Rule 3: ``coords.window_bed_to_contig``),
-* the **true** tandem repeat length from consecutive ``45S`` anchor starts
+* the estimated tandem repeat length from consecutive ``45S`` anchor starts
   (Rule 2b: ``coords.anchor_spacings`` -- never ``RDNA`` start spacing, which is
   wrong for the reverse-complement pass),
 * ``array_id`` from ``coords.split_arrays`` (one id per tandem array on a contig),
@@ -248,7 +248,35 @@ def haplotype_units(
                             else "False",
                         }
                     )
-    return rows
+    return physical_arrays(rows)
+
+
+def physical_arrays(rows):
+    """Assign strand-independent IDs and local indices after coordinate conversion.
+
+    Keep pass-specific estimates for homogeneous arrays. Spacing across a
+    change of orientation has no common anchor, so exclude mixed arrays
+    from length-based inference while retaining all calls for CNV.
+    """
+    contigs = {}
+    for row in rows:
+        contigs.setdefault((row["tag"], row["contig"]), []).append(row)
+    result = []
+    for items in contigs.values():
+        items.sort(key=lambda r: (int(r["start"]), int(r["end"]), r["strand"]))
+        ids = coords.split_arrays([int(r["start"]) for r in items],
+                                  [int(r["end"]) for r in items])
+        groups = {}
+        for index, row in zip(ids, items):
+            groups.setdefault(index, []).append(row)
+        for index, group in groups.items():
+            mixed = len({r["strand"] for r in group}) > 1
+            for pos, row in enumerate(sorted(group, key=lambda r: int(r["anchor_start"]))):
+                row.update(array_id=str(index), unit_index=str(pos))
+                if mixed:
+                    row.update(len_reliable="False", length_shifted="False")
+                result.append(row)
+    return result
 
 
 def write_table(rows: list[dict[str, str]], out_path: Path) -> None:
@@ -281,7 +309,7 @@ def summarise(rows: list[dict[str, str]]) -> dict[str, int]:
         stats["reliable" if reliable else "unreliable"] += 1
         if reliable:
             stats["shifted" if row["length_shifted"] == "True" else "canonical"] += 1
-        arrays.add((row["tag"], row["contig"], row["strand"], row["array_id"]))
+        arrays.add((row["tag"], row["contig"], row["array_id"]))
         contigs.add((row["tag"], row["contig"]))
         tags.add(row["tag"])
     stats["arrays"] = len(arrays)
@@ -302,7 +330,7 @@ def format_summary(stats: dict[str, int], missing: list[str], mismatched: list[s
         f"  repeat units (total)  : {stats['units']:>6}"
         f"   (+ {stats['fwd']} / - {stats['rev']})",
         f"  units with reliable   : {stats['reliable']:>6}"
-        f"   (unreliable edge: {stats['unreliable']})",
+        f"   (excluded: {stats['unreliable']})",
         f"  canonical (|d| <= 1kb): {stats['canonical']:>6}  ({canonical_pct:.1f} %)",
         f"  length-shifted        : {stats['shifted']:>6}",
         f"  summed unit length    : {stats['unit_bp'] / 1e6:>6.1f} Mb",
@@ -342,7 +370,7 @@ def main(argv: list[str] | None = None) -> int:
     mismatched: list[str] = []
     for index, tag in enumerate(tags, start=1):
         marker = build_batch_tasks.read_marker(tag)
-        if marker is None:
+        if marker is None or marker["tag"] != tag or marker["task_exit"] != "0":
             missing.append(tag)
             continue
         meta = metadata[tag]
@@ -364,6 +392,9 @@ def main(argv: list[str] | None = None) -> int:
     stats = summarise(rows)
     print(format_summary(stats, missing, mismatched))
 
+    if missing or mismatched:
+        print("Incomplete or inconsistent BED inputs. Refusing to publish", file=sys.stderr)
+        return 1
     if write_output and rows:
         write_table(rows, args.out)
         print(f"  written               : {args.out}")

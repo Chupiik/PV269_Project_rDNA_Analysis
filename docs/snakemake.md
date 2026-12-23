@@ -2,9 +2,8 @@
 
 The whole pipeline is wrapped in `Snakefile` + `config/snakemake.yaml` +
 `profiles/metacentrum/config.yaml`.  The DAG is driven by the Stage 1 task
-table `results/qc/batch_tasks.tsv` (462 tags), and every heavy rule targets
-the **existing completion markers**, so the finished 462 Stage 2 and 462
-Stage 3 jobs are never re-queued.
+table `results/qc/batch_tasks.tsv` (462 tags). Review the dry run before submission.
+The revised workflow invalidates historical QC.
 
 ## 1. Where Snakemake is (checked on `skirit`, 2026-12-12)
 
@@ -49,6 +48,7 @@ Stage 4 (local)   stats_profile        -> stats_cnv.tsv, stats_sv.tsv,
                                            stage4_summary.txt
 Stage 4 (local)   plot_figures         -> figA/figB/figC.{png,pdf}
                   dotplots (optional)  -> results/figures/dotplots/*
+Stage 5 (local)   structural_variation -> results/structural/* (from Stage 3)
 ```
 
 `annotate_rdna` and `map_and_qc` wrap `scripts/02_andro_array.pbs` and
@@ -71,7 +71,7 @@ $SMK -n -p --profile profiles/metacentrum
 $SMK --profile profiles/metacentrum --until build_batch_tasks
 # then re-invoke Snakemake: the 462 tags are now read at parse time.
 
-# Full workflow: submits only missing/failed Stage 2/3 jobs via qsub.
+# Full workflow: submits missing or outdated Stage 2/3 jobs via qsub.
 $SMK --profile profiles/metacentrum
 
 # Optional representative dotplots (small <=500 kb slices only).
@@ -81,37 +81,36 @@ $SMK --profile profiles/metacentrum dotplots
 **Agent boundary:** the agent never runs these commands without `-n` and never
 runs `qsub`/`qdel`/`qalter`.  The human submits the workflow.
 
-## 4. Why the 462 finished cluster jobs are not re-run
+## 4. Dependency tracking and the historical cohort
 
-* `annotate_rdna` outputs `results/bed/{tag}.done`; `map_and_qc` outputs
-  `results/qc/array_qc/{tag}.done` — the exact files already on disk.
-* Their completion inputs (`batch_tasks.tsv`, `units_master.tsv`, BED markers,
-  QC shards) are wrapped in `ancient()`, so only **existence** matters, not
-  mtime.  A regenerated upstream table cannot invalidate a finished job.
-* To deliberately redo one haplotype, delete its marker (human decision), e.g.
-  `rm results/bed/HG00097_hap1.done`, then re-run Snakemake.  `FORCE=1` in the
-  PBS scripts is the equivalent manual override.
+The workflow tracks source files, task metadata, references, strand BEDs,
+markers and both per-task QC tables. Scheduled PBS wrappers receive `FORCE=1`
+so their internal skip logic cannot override Snakemake. Both wrappers publish
+data before the success marker. Empty strand passes now produce empty files.
 
-## 5. Dry-run / DAG verification (safe, no qsub)
+The existing workspace predates local flank QC. A full rebuild can schedule
+462 annotations and 462 mappings. When the original assemblies and annotation
+settings are unchanged, the existing BEDs can be treated as frozen inputs.
 
 ```bash
-# Normal dry run: 0 jobs, 0 Stage 2/3 jobs to re-run.
-$SMK -n --profile profiles/metacentrum
-#   -> "Nothing to be done (all requested files are present and up to date)."
-
-# Full DAG validation (also dry-run: --dag implies -n).  This is the ONLY
-# sanctioned use of --forceall; never combine it with real execution.
-$SMK --forceall --profile profiles/metacentrum --dag > tmp/full_dag.dot
-grep -c 'label = "annotate_rdna' tmp/full_dag.dot   # 462
-grep -c 'label = "map_and_qc'   tmp/full_dag.dot   # 462
-grep -c 'label = "parse_bed'    tmp/full_dag.dot   # 1
-grep -c 'label = "merge_qc'     tmp/full_dag.dot   # 1
-grep -c 'label = "stats_profile' tmp/full_dag.dot  # 1
-grep -c 'label = "plot_figures'  tmp/full_dag.dot  # 1
+$SMK --cores 1 --dry-run --quiet
+$SMK --cores 1 --dry-run --quiet --config reuse_beds=true
 ```
 
-Verified on 2026-12-12: the normal dry run schedules **0 jobs** and the full
-DAG contains **462 `annotate_rdna` + 462 `map_and_qc`** nodes.
+Before the CIGAR run the second dry run scheduled zero annotations and 462 mappings.
+The reuse check permits missing historical zero-byte passes and verifies marker
+identity, success and byte counts. The parser also checks unit counts at runtime.
+These checks cannot establish that references and assemblies are unchanged.
+
+The December 15 CIGAR run completed all 462 mappings. The immutable
+`local_flanks_v2` shards and their markers record the original joint QC.
+The local `merge_qc` rule executes `python3 -m src.merge_cohort`, which validates
+these inputs and rebuilds both cohort tables under `independent_flanks_v3`.
+Use this entry point for cohort output. The lower-level `src.qc_and_assign --merge`
+alone writes the intermediate joint classification. Its status counts differ
+from the final flank-only counts. No new mapping is required for this change.
+
+## 5. DAG verification
 
 Fresh-clone portability check (safe: `-n` only; a clone has no `results/`):
 
@@ -156,8 +155,10 @@ Resources come from `config/snakemake.yaml` (Stage 2: 2 CPU / 8 GB / 8 GB
 scratch / 2 h; Stage 3: 4 CPU / 24 GB / 10 GB scratch / 2 h).  Submission is
 throttled to `max-jobs-per-second: 1` and
 `max-status-checks-per-second: 1`; `jobs: 100` is the concurrency cap (override
-with `--jobs N`).  Stage 1, `parse_bed`, `merge_qc` and both Stage 4 rules are
+with `--jobs N`).  Stage 1, `parse_bed`, `merge_qc`, both Stage 4 rules and Stage 5 are
 `localrules`.
 
 Per-rule logs land in `logs/snakemake/` (`annotate_rdna/<tag>.log`,
 `map_and_qc/<tag>.log`, `stats_profile.log`, `plot_figures.log`, ...).
+
+See [Stage 5](structural.md) for a direct run against completed data.

@@ -1,5 +1,21 @@
 # System Patterns — Architecture & Conventions
 
+> Current cohort update, December 15. The CIGAR run is complete. Use
+> src.merge_cohort for independent_flanks_v3. Complete describes local flank
+> recovery independent of chromosome confidence. See activeContext.md for
+> final counts and interpretation. This supersedes older workflow notes.
+
+
+## Revision of 2026-12-15 (supersedes conflicting details below)
+
+Physical array joins use (tag, contig, array_id). Strand belongs to the unit.
+Local flank projection uses cg:Z: CIGAR, query orientation and adjacent-array
+bounds. Ambiguous is distinct from Truncated. Per-task CNV has no diploid rows.
+The strict cohort merge checks both haplotypes, shard identities, counts and
+unit agreement. Missing chromosome assignments remain unknown.
+Snakemake tracks actual products and sources. Frozen BED reuse is opt-in.
+
+
 > Last updated: 2026-12-12 (Stage 4 revised + Snakemake workflow; see docs/snakemake.md)
 
 ## 1. Directory layout (workspace = the checkout containing `Snakefile`; on MetaCentrum `/storage/brno2/home/patrik-chupac/PV269/Project`)

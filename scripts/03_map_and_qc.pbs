@@ -22,7 +22,7 @@
 #      (CHM13 ships as one 979 MB bgzf without .fai -> symlink + samtools faidx
 #      writes .fai/.gzi in scratch; the read-only data dir is never touched and
 #      no 3.1 Gbp copy is made)
-#   4. minimap2 -x asm5  chm13_acro.fa  vs  <tag>.rdna.fa  -> <tag>.paf
+#   4. minimap2 -c -x asm5  chm13_acro.fa  vs  <tag>.rdna.fa  -> <tag>.paf
 #   5. python3 -m src.qc_and_assign --tag <tag> --paf <tag>.paf
 #      -> results/qc/array_qc/<tag>.array_qc.tsv, <tag>.cnv_summary.tsv
 #      -> results/qc/array_qc/<tag>.done  (idempotency marker)
@@ -57,6 +57,7 @@
 #   ls results/qc/array_qc/*.failed 2>/dev/null
 #   # a full resubmit is safe: finished tasks exit 0 immediately
 #
+# Historical measurements without -c. Recheck resources for CIGAR output.
 # SIZING (measured locally on HG00097_hap1, the largest rDNA-contig set so far:
 #   39 contigs / 389 MB extracted; reference = the 411 Mb acrocentric set)
 #   minimap2 -x asm5 -t 4            148 s, 14.0 GB peak RSS
@@ -206,7 +207,7 @@ cleanup() {
     local code=$?
     echo "[$(date -u +%H:%M:%S)] cleanup (exit=$code state=$EXIT_STATE)"
     case "$EXIT_STATE" in
-        ok)   publish || { echo "WARNING: publish incomplete" >&2; code=1; } ;;
+        ok)   : ;;
         fail) write_failed_marker "$FAILED_STEP" "$code" ;;
         skip) : ;;
     esac
@@ -264,7 +265,7 @@ rdna_banner "Stage 3 task $TASK_ID/$N_TASKS -- $TAG" \
             "superpop    : $SUPERPOP" \
             "units table : $UNITS" \
             "chm13       : $CHM13_SRC" \
-            "preset      : minimap2 -x $PRESET (ncpus=$NCPUS)"
+            "preset      : minimap2 -c -x $PRESET (ncpus=$NCPUS)"
 
 # Local dry run (no PBS, no heavy compute): resolve everything, then stop.
 if [ "${DRY_RUN:-0}" = "1" ] || [ -z "${PBS_JOBID:-}" ]; then
@@ -276,7 +277,7 @@ if [ "${DRY_RUN:-0}" = "1" ] || [ -z "${PBS_JOBID:-}" ]; then
     echo "  samtools faidx -r contigs.txt -o rdna.fa \$ASM"
     echo "  ln -s \$CHM13 scratch/chm13.fa.gz && samtools faidx scratch/chm13.fa.gz"
     echo "  samtools faidx scratch/chm13.fa.gz 'CHM13#0#chr{13,14,15,21,22}' > chm13_acro.fa"
-    echo "  minimap2 -x $PRESET -t $NCPUS chm13_acro.fa rdna.fa > ${TAG}.paf"
+    echo "  minimap2 -c -x $PRESET -t $NCPUS chm13_acro.fa rdna.fa > ${TAG}.paf"
     echo "  python3 -m src.qc_and_assign --tag $TAG --paf ${TAG}.paf --units $UNITS"
     EXIT_STATE="skip"
     exit 0
@@ -332,8 +333,8 @@ echo "[$(date -u +%H:%M:%S)] rDNA-positive contigs: $N_CONTIGS"
 
 if [ "$N_CONTIGS" -eq 0 ]; then
     echo "[$(date -u +%H:%M:%S)] $TAG has no rDNA contigs -> 0 arrays"
-    write_done_marker 0 0 0 0
-    EXIT_STATE="ok"; exit 0
+    echo "Missing observations require review before cohort merge" >&2
+    exit 4
 fi
 
 # ---------------------------------------------------------------------------
@@ -372,13 +373,13 @@ echo "[$(date -u +%H:%M:%S)] reference: $(grep -c '^>' "$ACRO_FA") chromosomes,"
 rm -f "$CHM13_LINK" "$CHM13_LINK.fai" "$CHM13_LINK.gzi" || true   # scratch budget
 
 # ---------------------------------------------------------------------------
-# 7. minimap2 -x asm5  (contig vs T2T-CHM13 acrocentrics)
+# 7. minimap2 -c -x asm5  (contig vs T2T-CHM13 acrocentrics)
 # ---------------------------------------------------------------------------
 PAF="$STAGE/${TAG}.paf"
 FAILED_STEP="minimap2_asm5"
 set +e
 run_step "minimap2_asm5" "$PAF" \
-    bash -c "'$MINIMAP2' -x $PRESET -t $NCPUS '$ACRO_FA' '$RDNS_FA' > '$PAF' 2>'$STAGE/mm2.log'"
+    bash -c "'$MINIMAP2' -c -x $PRESET -t $NCPUS '$ACRO_FA' '$RDNS_FA' > '$PAF' 2>'$STAGE/mm2.log'"
 MM_RC=$?
 set -e
 [ "$MM_RC" -eq 0 ] || { echo "ERROR: minimap2 failed (exit=$MM_RC)" >&2; EXIT_STATE="fail"; exit "$MM_RC"; }
@@ -410,7 +411,7 @@ echo " $TAG assembly QC"
 echo "--------------------------------------------------------------"
 echo " rDNA contigs           : $N_CONTIGS"
 echo " tandem arrays          : $N_ARRAYS"
-echo " Complete / Truncated   : $N_COMPLETE / $(( N_ARRAYS - N_COMPLETE ))"
+echo " Complete / other       : $N_COMPLETE / $(( N_ARRAYS - N_COMPLETE ))"
 echo " chromosome assigned    : $N_ASSIGNED"
 echo " units in those arrays  : $N_UNITS"
 awk -F'\t' 'NR==1{for(i=1;i<=NF;i++) c[$i]=i; next}
@@ -419,6 +420,7 @@ awk -F'\t' 'NR==1{for(i=1;i<=NF;i++) c[$i]=i; next}
 echo " scratch usage          : $(du -sh "$STAGE" 2>/dev/null | cut -f1)"
 echo "--------------------------------------------------------------"
 
+publish || exit 4
 write_done_marker "$N_ARRAYS" "$N_COMPLETE" "$N_ASSIGNED" "$N_UNITS"
 EXIT_STATE="ok"
 echo "[$(date -u +%H:%M:%S)] $TAG finished OK"

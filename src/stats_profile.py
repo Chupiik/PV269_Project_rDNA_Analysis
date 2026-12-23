@@ -1,75 +1,9 @@
 #!/usr/bin/env python3
-"""Stage 4A: downstream statistics for 45S rDNA copy number (RQ1) and structure (RQ2).
+"""Stage 4A: assembly-derived CNV, orientation and length summaries.
 
-Pipeline position
------------------
-Stage 3 (``src/qc_and_assign.py``) produced three authoritative tables:
-
-``results/tables/units_master.tsv``  one row per 45S repeat unit (Stage 2 lift)
-``results/tables/array_qc.tsv``      one row per tandem array + ``Complete``/``Truncated``
-                                     verdict, chromosome call, DJ/PJ coverage
-``results/tables/cnv_summary.tsv``   copy number at the scopes ``array``,
-                                     ``haplotype_chr``, ``haplotype``,
-                                     ``diploid_chr``, ``diploid``
-
-This module **reuses those columns verbatim** (no re-definition of
-``Complete``/``Truncated``, no re-bucketing of CNV) and only adds statistics on
-top.  The one derived quantity is the *true* diploid copy number: Stage 3 writes
-its ``diploid``/``diploid_chr`` scopes **per haplotype task** (a PBS array task
-sees exactly one haplotype), so ``sum(n_units)`` over those rows equals the
-haploid total (50,895).  Stage 4 therefore rebuilds the diploid total by
-summing the two ``haplotype`` rows of each sample, and records that provenance
-in the ``notes`` column (``derived_from=haplotype``).
-
-Research questions
-------------------
-RQ1  copy-number variation & assembly QC
-    * haploid total CNV (all 462 haplotypes) and diploid total CNV
-      (231 two-haplotype individuals);
-    * ``Complete``-array copy number per acrocentric chromosome, plus a
-      sensitivity analysis over all 2,148 chromosome-assigned arrays
-      (``Complete`` + ``Truncated``);
-    * Kruskal-Wallis across HPRC superpopulations (AFR/AMR/EAS/EUR/SAS,
-      ``unassigned`` excluded) and across chr13/14/15/21/22 (``Complete`` only),
-      each followed by pairwise Mann-Whitney U with Benjamini-Hochberg FDR;
-    * **hifiasm-only is the primary basis of every superpopulation test**
-      (450 assigned haplotypes / 225 individuals; 452 / 226 including the two
-      unassigned haplotypes of HG005).  The 10 verkko haplotypes stay in the
-      cohort totals, assembler comparisons and chromosome/intra-array analyses,
-      but are excluded here: 4/5 verkko individuals (8/10 haplotypes) are EUR
-      and have almost no unplaced contigs, which would depress EUR unit counts;
-    * hifiasm-only trio/hic ``Complete`` recovery (Fisher);
-    * within-individual homologue correlation (Spearman) and ``pat`` vs ``mat``
-      symmetry (Wilcoxon signed-rank), plus diploid CNV by biological sex;
-    * ``Complete`` vs ``Truncated`` rates by chromosome, ``assembly_method``
-      (hifiasm/verkko) and ``phasing`` (trio/hic) via chi-square / Fisher.
-
-RQ2  intra-array structural heterogeneity
-    * frequency of length-shifted units (``len_reliable`` and
-      ``length_shifted``), split into contractions (< 43,838 bp) vs expansions
-      (> 45,838 bp);
-    * strand inversions (``strand == '-'``) and arrays with mixed strands;
-    * chromosome/superpopulation tests on both classes; superpopulation
-      inference uses **per-individual / per-haplotype shift rates** (unit-level
-      counts stay descriptive to avoid pseudoreplication);
-    * three array-position groups (``first_unit``, ``interior_unit``,
-      ``last_unit``) -- first and interior share ``next_start`` and are tested
-      against each other, while ``last_unit`` uses ``end - start`` and is never
-      pooled into a "boundary" group;
-    * ``45S`` core vs ``IGS`` (``unit_len - anchor_len``) variance
-      decomposition (Levene / Mann-Whitney).
-
-Outputs
--------
-``results/tables/stats_cnv.tsv``   RQ1 statistics (tidy, one test per row)
-``results/tables/stats_sv.tsv``    RQ2 statistics (same schema)
-``results/tables/stage4_summary.txt``  human-readable report
-
-Usage
------
-    export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-    python3 -m src.stats_profile                # write all three outputs
-    python3 -m src.stats_profile --self-test    # logic self-test, no data
+Population inference uses one hifiasm observation per assigned individual.
+Paired chromosome comparisons require both haplotypes for both chromosomes.
+Unit and array tests are descriptive. See cohort_report for interpretation.
 """
 
 from __future__ import annotations
@@ -699,23 +633,30 @@ def analyse_core_igs(units: list[dict[str, str]],
 # --------------------------------------------------------------------------- #
 # Derived quantities (all reuse Stage 3 columns verbatim)
 # --------------------------------------------------------------------------- #
-def array_key(row: dict[str, str]) -> tuple[str, str, str, str]:
-    """``(tag, contig, strand, array_id)`` -- the join key between units and arrays.
+def array_key(row):
+    return row["tag"], row["contig"], row["array_id"]
 
-    ``array_id`` is numbered per contig *and strand* (reverse-strand arrays restart
-    at ``0``), so ``strand`` must be part of the key: three contigs in the cohort
-    carry both a ``+`` and a ``-`` array with ``array_id == "0"``.
-    """
-    return row["tag"], row["contig"], row["strand"], row["array_id"]
+
+def cohort_diploids(cnv):
+    """Read the cohort table and reject stale/duplicated per-task totals."""
+    haps = [r for r in cnv if r["scope"] == "haplotype"]
+    expected = {r["sample_id"]: r for r in diploid_totals(haps)}
+    rows = [r for r in cnv if r["scope"] == "diploid"]
+    if (len(rows) != len(expected) or len(haps) != 2 * len(rows)
+            or {r["sample_id"] for r in rows} != set(expected)):
+        raise ValueError("Invalid diploid table. Rebuild Stage 3 cohort merge")
+    for row in rows:
+        for field in ("n_units", "n_units_complete", "n_arrays", "n_arrays_complete"):
+            if int(row[field]) != expected[row["sample_id"]][field]:
+                raise ValueError(f"Diploid {field} disagrees with haplotypes")
+    return rows
 
 
 def diploid_totals(haplotype_rows: list[dict[str, str]],
                    require_two_haploids: bool = True) -> list[dict[str, object]]:
     """Rebuild per-individual (diploid) CNV by summing the two haplotype rows.
 
-    Stage 3 writes ``scope == "diploid"`` rows per haplotype task, so a sample's
-    diploid copy number is the sum of its ``hap1`` + ``hap2`` ``haplotype``
-    rows; this function performs exactly that aggregation.
+    Used as an independent cross-check on cohort totals.
     """
     per_sample: dict[str, list[dict[str, str]]] = defaultdict(list)
     for row in haplotype_rows:
@@ -724,7 +665,7 @@ def diploid_totals(haplotype_rows: list[dict[str, str]],
     out: list[dict[str, object]] = []
     for sample, rows in sorted(per_sample.items()):
         haps = sorted({row["hap"] for row in rows})
-        if require_two_haploids and len(haps) != 2:
+        if require_two_haploids and (len(haps) != 2 or len(rows) != 2):
             continue
         first = rows[0]
         out.append({
@@ -869,7 +810,7 @@ def units_with_context(units: list[dict[str, str]],
 
 
 def is_reliable(unit: dict[str, str]) -> bool:
-    """``len_reliable == True`` (11 edge units in the cohort are marked False)."""
+    """``len_reliable == True`` (edge and mixed-array estimates may be excluded)."""
     return unit.get("len_reliable") == "True"
 
 
@@ -879,9 +820,9 @@ def is_shifted(unit: dict[str, str]) -> bool:
 
 
 def unit_class(unit: dict[str, str]) -> str:
-    """Coarse class used by the figures: Canonical / Length shift / Inversion."""
+    """Coarse class used by the figures: Canonical / Length shift / Reverse."""
     if unit.get("strand") == "-":
-        return "Inversion"
+        return "Reverse"
     if not is_reliable(unit):
         return "Unreliable"
     return "Length shift" if is_shifted(unit) else "Canonical"
@@ -891,7 +832,7 @@ def complete_array_units(
     units: list[dict[str, str]], arrays: list[dict[str, str]]
 ) -> list[tuple[dict[str, str], list[dict[str, str]]]]:
     """``[(array_row, units sorted by unit_index)]`` for every ``Complete`` array."""
-    by_array: dict[tuple[str, str, str, str], list[dict[str, str]]] = defaultdict(list)
+    by_array: dict[tuple[str, str, str], list[dict[str, str]]] = defaultdict(list)
     for unit in units:
         by_array[array_key(unit)].append(unit)
     out = []
@@ -921,7 +862,7 @@ def analyse_rq1(units: list[dict[str, str]], arrays: list[dict[str, str]],
     del units  # RQ1 is entirely array/copy-number level
     result: dict[str, object] = {}
     haplo = [row for row in cnv if row["scope"] == "haplotype"]
-    diplo = diploid_totals(haplo)
+    diplo = cohort_diploids(cnv)
     complete = [row for row in arrays if row["status"] == "Complete"]
     result.update(n_haplotypes=len(haplo), n_individuals=len(diplo),
                   n_arrays=len(arrays), n_arrays_complete=len(complete))
@@ -938,9 +879,9 @@ def analyse_rq1(units: list[dict[str, str]], arrays: list[dict[str, str]],
               f"units_sum={sum(hap_vals)}")
     result["diploid"] = table.describe(
         rq="RQ1", analysis="cnv_totals", trait="diploid_total_cnv",
-        group_by="scope=diploid(derived)", label="all_individuals",
+        group_by="scope=diploid", label="all_individuals",
         values=dip_vals,
-        notes=f"derived_from=haplotype;sum_of_2_haplotypes;unit=individual;"
+        notes=f"source=cohort_merge;sum_of_2_haplotypes;unit=individual;"
               f"units_sum={sum(dip_vals)}")
     result["haploid_complete"] = table.describe(
         rq="RQ1", analysis="cnv_totals", trait="haploid_complete_cnv",
@@ -948,9 +889,9 @@ def analyse_rq1(units: list[dict[str, str]], arrays: list[dict[str, str]],
         notes="n_units_complete;Complete arrays only")
     result["diploid_complete"] = table.describe(
         rq="RQ1", analysis="cnv_totals", trait="diploid_complete_cnv",
-        group_by="scope=diploid(derived)", label="all_individuals",
+        group_by="scope=diploid", label="all_individuals",
         values=dip_complete,
-        notes="n_units_complete;derived_from=haplotype")
+        notes="n_units_complete;source=cohort_merge")
 
     # ---- per-chromosome descriptives (array_qc verbatim) -------------------
     chr_order = ACRO + (ACRO_LABEL,)
@@ -961,7 +902,7 @@ def analyse_rq1(units: list[dict[str, str]], arrays: list[dict[str, str]],
         per_chr[chrom] = {
             "n_arrays": len(rows),
             "n_complete": len(comp),
-            "n_truncated": len(rows) - len(comp),
+            "n_truncated": sum(r["status"] == "Truncated" for r in rows),
             "units": sum(int(row["n_units"]) for row in rows),
             "units_complete": sum(int(row["n_units"]) for row in comp),
         }
@@ -1019,68 +960,13 @@ def analyse_rq1(units: list[dict[str, str]], arrays: list[dict[str, str]],
     # ---- Kruskal-Wallis: superpopulations (hifiasm only) -------------------
     # n_a on each omnibus row is n_assigned (450 / 225); notes carry n_total
     # (452 / 226) so the two unassigned hifiasm haplotypes stay explicit.
-    result["kw_haploid_superpop"] = kruskal_pairwise(
-        table, rq="RQ1", analysis="cnv_superpopulation",
-        trait="haploid_total_cnv", group_by="superpopulation",
-        groups=groups_by(assigned_hif_haps, "superpopulation", "n_units"),
-        order=SUPERPOPS,
-        notes=superpop_scope_note(n_hif_haps, n_assigned_haps, "haplotype",
-                                  "total_cnv"))
     result["kw_diploid_superpop"] = kruskal_pairwise(
         table, rq="RQ1", analysis="cnv_superpopulation",
         trait="diploid_total_cnv", group_by="superpopulation",
         groups=groups_by(assigned_hif_indivs, "superpopulation", "n_units"),
         order=SUPERPOPS,
         notes=superpop_scope_note(n_hif_indivs, n_assigned_indivs,
-                                  "individual", "derived_from=haplotype"))
-    result["kw_haploid_complete_superpop"] = kruskal_pairwise(
-        table, rq="RQ1", analysis="cnv_superpopulation_complete_only",
-        trait="haploid_complete_cnv", group_by="superpopulation",
-        groups=groups_by(assigned_hif_haps, "superpopulation",
-                         "n_units_complete"),
-        order=SUPERPOPS,
-        notes=superpop_scope_note(n_hif_haps, n_assigned_haps, "haplotype",
-                                  "Complete_arrays_only"))
-
-    # ---- Kruskal-Wallis: acrocentric chromosomes (Complete only) ----------
-    # Chromosome-level analyses intentionally keep every assembler.
-    result["kw_complete_chr"] = kruskal_pairwise(
-        table, rq="RQ1", analysis="cnv_chromosome_complete_only",
-        trait="complete_array_cnv", group_by="chr",
-        groups=groups_by([row for row in complete if row["chr"] in ACRO],
-                         "chr", "n_units"),
-        order=ACRO, notes="status=Complete;unit=array;unassigned_excluded;"
-                          "all_assemblers")
-    result["kw_haplotype_chr_complete"] = kruskal_pairwise(
-        table, rq="RQ1", analysis="cnv_chromosome_complete_only",
-        trait="haplotype_chr_complete_cnv", group_by="chr",
-        groups=groups_by([row for row in cnv if row["scope"] == "haplotype_chr"
-                          and row["chr"] in ACRO], "chr", "n_units_complete"),
-        order=ACRO, notes="scope=haplotype_chr;n_units_complete;"
-                          "unit=haplotype-chromosome;zeros_included;"
-                          "all_assemblers")
-    # Same comparison restricted to haplotype-chromosomes that actually carry a
-    # Complete array, i.e. copy number *given* that the array passed flank QC.
-    result["kw_haplotype_chr_complete_positive"] = kruskal_pairwise(
-        table, rq="RQ1", analysis="cnv_chromosome_complete_only",
-        trait="haplotype_chr_complete_cnv_positive", group_by="chr",
-        groups=groups_by([row for row in cnv if row["scope"] == "haplotype_chr"
-                          and row["chr"] in ACRO
-                          and int(row["n_arrays_complete"]) > 0],
-                         "chr", "n_units_complete"),
-        order=ACRO, notes="scope=haplotype_chr;n_arrays_complete>0;"
-                          "unit=haplotype-chromosome;all_assemblers")
-
-    # ---- sensitivity: all chromosome-assigned arrays, no Complete filter ---
-    assigned_arrays = [row for row in arrays if row["chr"] in ACRO]
-    result["n_assigned_arrays_all_status"] = len(assigned_arrays)
-    result["kw_all_assigned_chr"] = kruskal_pairwise(
-        table, rq="RQ1", analysis="cnv_chromosome_all_assigned_sensitivity",
-        trait="array_cnv_all_assigned", group_by="chr",
-        groups=groups_by(assigned_arrays, "chr", "n_units"),
-        order=ACRO,
-        notes=f"status=Complete+Truncated;unit=array;n={len(assigned_arrays)};"
-              "unassigned_excluded;sensitivity_no_Complete_flank_filter")
+                                  "individual", "source=cohort_merge"))
 
     # ---- biological sex ----------------------------------------------------
     sex_values = {
@@ -1091,13 +977,13 @@ def analyse_rq1(units: list[dict[str, str]], arrays: list[dict[str, str]],
         table.describe(
             rq="RQ1", analysis="cnv_by_sex", trait="diploid_total_cnv",
             group_by="sex", label=sex, values=values,
-            notes="unit=individual;derived_from=haplotype;"
+            notes="unit=individual;source=cohort_merge;"
                   "sex_from_hprc_metadata")
     result["sex_mwu"] = mannwhitney_pair(
         table, rq="RQ1", analysis="cnv_by_sex", trait="diploid_total_cnv",
         group_by="sex", a_label="female", b_label="male",
         a_values=sex_values["female"], b_values=sex_values["male"],
-        notes="unit=individual;derived_from=haplotype;"
+        notes="unit=individual;source=cohort_merge;"
               "sex_from_hprc_metadata")
 
     # ---- within-individual homologues (RQ1) --------------------------------
@@ -1107,7 +993,7 @@ def analyse_rq1(units: list[dict[str, str]], arrays: list[dict[str, str]],
 
 def analyse_qc_rates(arrays: list[dict[str, str]],
                      table: StatTable) -> dict[str, object]:
-    """``Complete`` vs ``Truncated`` rates by chromosome, method and phasing (RQ1).
+    """``Complete`` vs ``Noncomplete`` rates by chromosome, method and phasing (RQ1).
 
     Every test is at the **array** level; arrays inside one haplotype are not
     independent observations, so p-values are descriptive of assembly structure
@@ -1121,9 +1007,9 @@ def analyse_qc_rates(arrays: list[dict[str, str]],
                   ) -> dict[str, dict[str, int]]:
         counts: dict[str, dict[str, int]] = {}
         for label in (order or ()):
-            counts[label] = {"Complete": 0, "Truncated": 0}
+            counts[label] = {"Complete": 0, "Noncomplete": 0}
         for row in arrays:
-            bucket = counts.setdefault(row[key], {"Complete": 0, "Truncated": 0})
+            bucket = counts.setdefault(row[key], {"Complete": 0, "Noncomplete": 0})
             bucket[row["status"]] = bucket.get(row["status"], 0) + 1
         if order:
             return {label: counts[label] for label in order}
@@ -1138,7 +1024,7 @@ def analyse_qc_rates(arrays: list[dict[str, str]],
     # superpopulation tests.  Unassigned arrays (HG005, 95 arrays) are counted
     # in n_total but excluded from the five-population table.
     hif_arrays = hifiasm_only(arrays)
-    by_superpop = {pop: {"Complete": 0, "Truncated": 0} for pop in SUPERPOPS}
+    by_superpop = {pop: {"Complete": 0, "Noncomplete": 0} for pop in SUPERPOPS}
     for row in hif_arrays:
         if row["superpopulation"] in by_superpop:
             by_superpop[row["superpopulation"]][row["status"]] += 1
@@ -1151,24 +1037,24 @@ def analyse_qc_rates(arrays: list[dict[str, str]],
 
     contingency(table, rq="RQ1", analysis="qc_status_by_chromosome",
                 trait="array_status", group_by="chr", counts=chr_all,
-                labels=("Complete", "Truncated"), order=chr_order,
+                labels=("Complete", "Noncomplete"), order=chr_order,
                 notes=note + ";all_assemblers")
     contingency(table, rq="RQ1", analysis="qc_status_by_chromosome_assigned",
                 trait="array_status", group_by="chr", counts=chr_acro,
-                labels=("Complete", "Truncated"), order=ACRO,
+                labels=("Complete", "Noncomplete"), order=ACRO,
                 notes=note + ";acrocentric_unassigned_excluded;all_assemblers")
     contingency(table, rq="RQ1", analysis="qc_status_by_assembly_method",
                 trait="array_status", group_by="assembly_method",
-                counts=by_method, labels=("Complete", "Truncated"),
+                counts=by_method, labels=("Complete", "Noncomplete"),
                 notes=note + ";all_assemblers;assembler_comparison")
     contingency(table, rq="RQ1", analysis="qc_status_by_phasing",
                 trait="array_status", group_by="phasing", counts=by_phasing,
-                labels=("Complete", "Truncated"),
+                labels=("Complete", "Noncomplete"),
                 notes=note + ";all_assemblers;confounded_by_assembly_method")
     contingency(
         table, rq="RQ1", analysis="qc_status_by_superpopulation",
         trait="array_status", group_by="superpopulation",
-        counts=by_superpop, labels=("Complete", "Truncated"),
+        counts=by_superpop, labels=("Complete", "Noncomplete"),
         order=SUPERPOPS,
         notes=note + ";" + superpop_scope_note(
             len(hif_arrays), n_superpop_arrays, "array",
@@ -1177,7 +1063,7 @@ def analyse_qc_rates(arrays: list[dict[str, str]],
     # Sensitivity: does the chromosome QC contrast change without verkko?
     # (It does not drive the conclusion, but the row makes the check auditable.)
     chr_acro_hif = {
-        chrom: {"Complete": 0, "Truncated": 0} for chrom in ACRO
+        chrom: {"Complete": 0, "Noncomplete": 0} for chrom in ACRO
     }
     for row in hif_arrays:
         if row["chr"] in chr_acro_hif:
@@ -1187,28 +1073,28 @@ def analyse_qc_rates(arrays: list[dict[str, str]],
         table, rq="RQ1",
         analysis="qc_status_by_chromosome_assigned_hifiasm_only",
         trait="array_status", group_by="chr", counts=chr_acro_hif,
-        labels=("Complete", "Truncated"), order=ACRO,
+        labels=("Complete", "Noncomplete"), order=ACRO,
         notes=note + ";acrocentric_unassigned_excluded;"
               "assembly_method=hifiasm;sensitivity_for_assembly_confounding")
 
     # hifiasm-only phasing comparison: verkko is 8/10 hic and collapses arrays,
     # so the pooled trio/hic recovery contrast is partly an assembly contrast.
     by_phasing_hif: dict[str, dict[str, int]] = {
-        "trio": {"Complete": 0, "Truncated": 0},
-        "hic": {"Complete": 0, "Truncated": 0},
+        "trio": {"Complete": 0, "Noncomplete": 0},
+        "hic": {"Complete": 0, "Noncomplete": 0},
     }
     for row in arrays:
         if row["assembly_method"] != "hifiasm":
             continue
         bucket = by_phasing_hif.setdefault(
-            row["phasing"], {"Complete": 0, "Truncated": 0})
+            row["phasing"], {"Complete": 0, "Noncomplete": 0})
         bucket[row["status"]] = bucket.get(row["status"], 0) + 1
     by_phasing_hif = {key: by_phasing_hif[key] for key in ("trio", "hic")}
     result["by_phasing_hifiasm"] = by_phasing_hif
     contingency(
         table, rq="RQ1", analysis="qc_status_by_phasing_hifiasm_only",
         trait="array_status", group_by="phasing", counts=by_phasing_hif,
-        labels=("Complete", "Truncated"), order=("trio", "hic"),
+        labels=("Complete", "Noncomplete"), order=("trio", "hic"),
         notes=note + ";assembly_method=hifiasm;fisher_exact_2x2")
     return result
 
@@ -1218,7 +1104,7 @@ def analyse_qc_rates(arrays: list[dict[str, str]],
 # --------------------------------------------------------------------------- #
 def analyse_rq2(units: list[dict[str, str]], arrays: list[dict[str, str]],
                 table: StatTable) -> dict[str, object]:
-    """Length-shift and inversion frequency, and their distribution (RQ2)."""
+    """Length-shift and reverse_orientation frequency, and their distribution (RQ2)."""
     result: dict[str, object] = {}
     ctx = units_with_context(units, arrays)
     reliable = [unit for unit in ctx if is_reliable(unit)]
@@ -1228,7 +1114,7 @@ def analyse_rq2(units: list[dict[str, str]], arrays: list[dict[str, str]],
     expansions = [unit for unit in shifted if int(unit["unit_len"]) > SHIFT_MAX]
     inverted = [unit for unit in ctx if unit["strand"] == "-"]
 
-    by_key: dict[tuple[str, str, str, str], list[dict[str, str]]] = defaultdict(list)
+    by_key: dict[tuple[str, str, str], list[dict[str, str]]] = defaultdict(list)
     for unit in ctx:
         by_key[array_key(unit)].append(unit)
     inverted_arrays = {key for key, members in by_key.items()
@@ -1271,7 +1157,7 @@ def analyse_rq2(units: list[dict[str, str]], arrays: list[dict[str, str]],
                    label="length_shifted",
                    values=[abs(int(u["dev_from_canonical"])) for u in shifted],
                    notes=f"reference={CANON}bp;unit=unit")
-    table.describe(rq="RQ2", analysis="strand_inversion", trait="unit_len",
+    table.describe(rq="RQ2", analysis="strand_orientation", trait="unit_len",
                    group_by="strand", label="reverse_minus",
                    values=[int(unit["unit_len"]) for unit in inverted],
                    notes="strand='-';unit=unit")
@@ -1283,12 +1169,12 @@ def analyse_rq2(units: list[dict[str, str]], arrays: list[dict[str, str]],
                     f"contractions={len(contractions)};"
                     f"expansions={len(expansions)};"
                     f"unreliable_excluded={len(ctx) - len(reliable)}")
-    table.add(rq="RQ2", analysis="strand_inversion", trait="inversion_fraction",
+    table.add(rq="RQ2", analysis="strand_orientation", trait="reverse_fraction",
               group_by="all", group_a="all_units", n_a=len(ctx),
               mean_a=(len(inverted) / len(ctx) if ctx else math.nan),
               test="descriptive",
               notes=f"inverted={len(inverted)}/{len(ctx)};"
-                    f"arrays_with_inversion={len(inverted_arrays)};"
+                    f"arrays_with_reverse={len(inverted_arrays)};"
                     f"fully_inverted_arrays={len(fully_inverted)};"
                     f"mixed_strand_arrays={len(mixed_arrays)}")
     # ---- per-chromosome / per-assembler / per-phasing shift rates ----------
@@ -1371,7 +1257,7 @@ def analyse_rq2(units: list[dict[str, str]], arrays: list[dict[str, str]],
               f"n_total_individuals={len(hif_samples)};"
               f"n_assigned_individuals={len(assigned_hif_samples)};"
               "unassigned_excluded;"
-              "use_per_individual_or_per_haplotype_rate_tests")
+              "use_per_individual_rate_tests")
     contingency(table, rq="RQ2", analysis="shift_by_assembly_method",
                 trait="length_shifted", group_by="assembly_method",
                 counts=by_method, labels=("Length shift", "Canonical"),
@@ -1389,17 +1275,12 @@ def analyse_rq2(units: list[dict[str, str]], arrays: list[dict[str, str]],
               "sensitivity_for_assembly_confounding")
 
     # ---- pseudoreplication-free superpopulation tests ----------------------
-    # One rate per individual (n_shifted/n_reliable over both haplotypes) and
-    # one per haplotype; the entity, not the unit, is the independent sample.
-    # Both use hifiasm only, matching the other superpopulation analyses.
+    # One hifiasm rate per individual across both haplotypes.
     rate_tests: dict[str, object] = {}
     rate_specs = (
         ("individual", lambda u: u["sample_id"],
          "shift_rate_superpopulation_per_individual",
          "individual_shift_rate"),
-        ("haplotype", lambda u: u["tag"],
-         "shift_rate_superpopulation_per_haplotype",
-         "haplotype_shift_rate"),
     )
     for entity, key_func, analysis, trait in rate_specs:
         counts, meta = entity_shift_counts(reliable_hif, key_func)
@@ -1434,28 +1315,28 @@ def analyse_rq2(units: list[dict[str, str]], arrays: list[dict[str, str]],
     # ---- 45S core vs IGS variance decomposition ----------------------------
     result["core_igs"] = analyse_core_igs(units, table)
 
-    # ---- inversions: array-level presence ---------------------------------
-    status_counts: dict[str, dict[str, int]] = {"Complete": {}, "Truncated": {}}
-    chr_counts = {chrom: {"Inversion": 0, "Forward only": 0}
+    # ---- reverse_orientations: array-level presence ---------------------------------
+    status_counts: dict[str, dict[str, int]] = {"Complete": {}, "Noncomplete": {}}
+    chr_counts = {chrom: {"Reverse": 0, "Forward only": 0}
                   for chrom in chr_order}
     for array in arrays:
         key = array_key(array)
         has_inv = key in inverted_arrays
-        bucket = status_counts.setdefault(array["status"], {})
-        bucket["Inversion"] = bucket.get("Inversion", 0) + int(has_inv)
+        bucket = status_counts.setdefault("Complete" if array["status"] == "Complete" else "Noncomplete", {})
+        bucket["Reverse"] = bucket.get("Reverse", 0) + int(has_inv)
         bucket["Forward only"] = bucket.get("Forward only", 0) + int(not has_inv)
         if array["chr"] in chr_counts:
-            chr_counts[array["chr"]]["Inversion"] += int(has_inv)
+            chr_counts[array["chr"]]["Reverse"] += int(has_inv)
             chr_counts[array["chr"]]["Forward only"] += int(not has_inv)
-    result["inversion_status"] = status_counts
-    contingency(table, rq="RQ2", analysis="inversion_by_status",
-                trait="array_has_inversion", group_by="status",
-                counts=status_counts, labels=("Inversion", "Forward only"),
-                order=("Complete", "Truncated"),
+    result["reverse_orientation_status"] = status_counts
+    contingency(table, rq="RQ2", analysis="reverse_by_status",
+                trait="array_has_reverse", group_by="status",
+                counts=status_counts, labels=("Reverse", "Forward only"),
+                order=("Complete", "Noncomplete"),
                 notes="unit=array;unit_has_strand_minus;expect_small_cells")
-    contingency(table, rq="RQ2", analysis="inversion_by_chromosome",
-                trait="array_has_inversion", group_by="chr",
-                counts=chr_counts, labels=("Inversion", "Forward only"),
+    contingency(table, rq="RQ2", analysis="reverse_by_chromosome",
+                trait="array_has_reverse", group_by="chr",
+                counts=chr_counts, labels=("Reverse", "Forward only"),
                 order=chr_order,
                 notes="unit=array;only_11_arrays_cohort_wide;expect_small_cells")
     return result
@@ -1573,471 +1454,6 @@ def analyse_boundaries(units: list[dict[str, str]], arrays: list[dict[str, str]]
 # --------------------------------------------------------------------------- #
 # Readable report
 # --------------------------------------------------------------------------- #
-def _p(value: object) -> str:
-    """Format a p-value compactly."""
-    try:
-        p = float(value)
-    except (TypeError, ValueError):
-        return "n/a"
-    if not math.isfinite(p):
-        return "n/a"
-    if p <= 0.0:
-        return "< 1e-300"
-    return f"{p:.2e}" if p < 1e-3 else f"{p:.4f}"
-
-
-def _row_for(rows: list[dict[str, object]], analysis: str,
-             test: str) -> dict[str, object]:
-    """First row matching ``analysis``/``test`` (the omnibus row)."""
-    for row in rows:
-        if row["analysis"] == analysis and row["test"] == test:
-            return row
-    return {}
-
-
-def _int(value: object) -> str:
-    """Thousands-separated integer."""
-    try:
-        return f"{int(float(value)):,}"
-    except (TypeError, ValueError):
-        return "n/a"
-
-
-def _num(value: object, digits: int = 1) -> str:
-    """Fixed-width decimal, ``n/a`` when missing."""
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return "n/a"
-    if not math.isfinite(number):
-        return "n/a"
-    return f"{number:.{digits}f}"
-
-
-def _kw_analysis(key: str) -> str:
-    """Map an RQ1 result key to the ``analysis`` id used in ``stats_cnv.tsv``."""
-    return {
-        "kw_haploid_superpop": "cnv_superpopulation",
-        "kw_diploid_superpop": "cnv_superpopulation",
-        "kw_haploid_complete_superpop": "cnv_superpopulation_complete_only",
-        "kw_complete_chr": "cnv_chromosome_complete_only",
-        "kw_haplotype_chr_complete": "cnv_chromosome_complete_only",
-        "kw_haplotype_chr_complete_positive": "cnv_chromosome_complete_only",
-        "kw_all_assigned_chr": "cnv_chromosome_all_assigned_sensitivity",
-    }[key]
-
-
-def build_summary(rq1: dict[str, object], qc: dict[str, object],
-                  rows_cnv: list[dict[str, object]], run_ids: str = "") -> str:
-    """Render the RQ1 half of ``stage4_summary.txt`` (arrays/QC/CNV)."""
-    hap, dip = rq1["haploid"], rq1["diploid"]
-    hap_c, dip_c = rq1["haploid_complete"], rq1["diploid_complete"]
-    out: list[str] = []
-    add = out.append
-
-    add("=" * 78)
-    add("Stage 4 -- Downstream statistical profiling of human 45S rDNA arrays")
-    add("=" * 78)
-    add(f"stage3 run_id        : {run_ids or 'n/a'}")
-    add("inputs               : results/tables/{units_master,array_qc,cnv_summary}.tsv")
-    add("outputs              : results/tables/{stats_cnv,stats_sv}.tsv")
-    add("                       results/figures/{figA,figB,figC}_*.{png,pdf}")
-    add("")
-    add(f"cohort haplotypes    : {_int(rq1['n_haplotypes'])} "
-        f"(hifiasm {_int(rq1['n_hifiasm_haplotypes'])}, verkko "
-        f"{_int(rq1['n_haplotypes'] - rq1['n_hifiasm_haplotypes'])})")
-    add(f"cohort individuals   : {_int(rq1['n_individuals'])} "
-        f"(hifiasm {_int(rq1['n_hifiasm_individuals'])}, verkko "
-        f"{_int(rq1['n_individuals'] - rq1['n_hifiasm_individuals'])})")
-    add(f"tandem arrays        : {_int(rq1['n_arrays'])} "
-        f"({_int(rq1['n_arrays_complete'])} Complete, "
-        f"{100 * rq1['n_arrays_complete'] / rq1['n_arrays']:.1f} %)")
-    add(f"superpopulation basis: hifiasm-only, "
-        f"{_int(rq1['n_superpop_haplotypes'])} assigned haplotypes / "
-        f"{_int(rq1['n_superpop_individuals'])} individuals across "
-        "AFR/AMR/EAS/EUR/SAS")
-    add(f"                       "
-        f"{_int(rq1['n_superpop_unassigned_haplotypes'])} hifiasm haplotypes / "
-        f"{_int(rq1['n_superpop_unassigned_individuals'])} individual (HG005) "
-        "unassigned, excluded")
-    add("")
-    add("-" * 78)
-    add("RQ1  COPY-NUMBER VARIATION & ASSEMBLY QC")
-    add("-" * 78)
-    add("rDNA copy number per haplotype (all arrays, all chromosomes)")
-    add(f"  n = {_int(hap['n'])}  mean = {_num(hap['mean'])}  median = "
-        f"{_num(hap['median'])}  q1-q3 = {_num(hap['q1'])}-{_num(hap['q3'])}  "
-        f"range = {_int(hap['min'])}-{_int(hap['max'])}")
-    add("rDNA copy number per diploid individual (sum of both haplotypes)")
-    add(f"  n = {_int(dip['n'])}  mean = {_num(dip['mean'])}  median = "
-        f"{_num(dip['median'])}  q1-q3 = {_num(dip['q1'])}-{_num(dip['q3'])}  "
-        f"range = {_int(dip['min'])}-{_int(dip['max'])}")
-    add("Complete-array-only copy number (lower bound: 568 arrays pass flank QC)")
-    add(f"  haploid  n = {_int(hap_c['n'])}  mean = {_num(hap_c['mean'])}  "
-        f"median = {_num(hap_c['median'])}  range = {_int(hap_c['min'])}-"
-        f"{_int(hap_c['max'])}")
-    add(f"  diploid  n = {_int(dip_c['n'])}  mean = {_num(dip_c['mean'])}  "
-        f"median = {_num(dip_c['median'])}  range = {_int(dip_c['min'])}-"
-        f"{_int(dip_c['max'])}")
-    add("")
-    add("Per acrocentric chromosome (array_qc.tsv verbatim)")
-    add("  chromosome                arrays  Complete  rate%    units  "
-        "units_Complete  med CNV (Complete)")
-    for chrom, stats in rq1["per_chr"].items():
-        rate = (100 * stats["n_complete"] / stats["n_arrays"]
-                if stats["n_arrays"] else 0.0)
-        med = ""
-        for row in rows_cnv:
-            if (row["analysis"] == "cnv_per_chromosome"
-                    and row["trait"] == "complete_array_cnv"
-                    and row["group_a"] == chrom):
-                med = row["median_a"]
-                break
-        add(f"  {chrom:<24s}{stats['n_arrays']:>8,}{stats['n_complete']:>10,}"
-            f"{rate:>8.1f}{stats['units']:>9,}{stats['units_complete']:>16,}"
-            f"{_num(med):>21}")
-    add("")
-    add("Per superpopulation (hifiasm-only; unassigned excluded from tests)")
-    add("  superpop  haplotypes  individuals  med haploid  med diploid  "
-        "med Complete")
-    for stats in rq1["superpop_stats"]:
-        add(f"  {stats['superpopulation']:<9s}{stats['n_haplotypes']:>12,}"
-            f"{stats['n_individuals']:>13,}{_num(stats['median_haploid']):>13}"
-            f"{_num(stats['median_diploid']):>13}"
-            f"{_num(stats['median_complete']):>15}")
-    add("")
-    add("Kruskal-Wallis + pairwise Mann-Whitney U (Benjamini-Hochberg FDR)")
-    for label, key, trait in (
-        (f"hifiasm-only haploid total CNV by superpopulation "
-         f"(N={rq1['n_superpop_haplotypes']} assigned)",
-         "kw_haploid_superpop", "haploid_total_cnv"),
-        (f"hifiasm-only diploid total CNV by superpopulation "
-         f"(N={rq1['n_superpop_individuals']} assigned)",
-         "kw_diploid_superpop", "diploid_total_cnv"),
-        (f"hifiasm-only haploid Complete-only CNV by superpopulation "
-         f"(N={rq1['n_superpop_haplotypes']} assigned)",
-         "kw_haploid_complete_superpop", "haploid_complete_cnv"),
-        ("Complete-array CNV by chromosome", "kw_complete_chr",
-         "complete_array_cnv"),
-        (f"all-assigned-array CNV by chromosome, Complete+Truncated "
-         f"(sensitivity, N={rq1['n_assigned_arrays_all_status']})",
-         "kw_all_assigned_chr", "array_cnv_all_assigned"),
-        ("Complete CNV per haplotype-chromosome (zeros included)",
-         "kw_haplotype_chr_complete", "haplotype_chr_complete_cnv"),
-        ("Complete CNV per haplotype-chromosome (>=1 Complete array)",
-         "kw_haplotype_chr_complete_positive",
-         "haplotype_chr_complete_cnv_positive"),
-    ):
-        kw = rq1[key]
-        pairs = [row for row in rows_cnv
-                 if row["analysis"] == _kw_analysis(key)
-                 and row["trait"] == trait
-                 and row["test"] == "mann_whitney_u"]
-        sig = [row for row in pairs if row["significant_bh"] == "yes"]
-        add(f"  {label}")
-        add(f"    H = {_num(kw.get('H'), 2)}  df = {kw.get('df', 'n/a')}  "
-            f"p = {_p(kw.get('p'))}  epsilon^2 = {_num(kw.get('epsilon_sq'), 3)}"
-            f"  BH-significant pairs = {len(sig)}/{len(pairs)}")
-        for row in sig:
-            add(f"      {row['group_a']} vs {row['group_b']}: p = "
-                f"{_p(row['p_value'])}, q = {_p(row['p_adj_bh'])}, "
-                f"mean {_num(row['mean_a'])} vs {_num(row['mean_b'])}, "
-                f"median {_num(row['median_a'])} vs {_num(row['median_b'])}, "
-                f"Cliff d = {_num(row['effect'], 2)}")
-    add("")
-    add("Complete vs Truncated arrays (chi-square; Fisher exact where 2x2)")
-    for label, analysis in (
-        ("by chromosome (incl. unassigned)", "qc_status_by_chromosome"),
-        ("by chromosome (assigned only)", "qc_status_by_chromosome_assigned"),
-        ("by assembly_method", "qc_status_by_assembly_method"),
-        ("by phasing", "qc_status_by_phasing"),
-        ("by superpopulation (hifiasm-only)", "qc_status_by_superpopulation"),
-        ("by chromosome (assigned, hifiasm-only sensitivity)",
-         "qc_status_by_chromosome_assigned_hifiasm_only"),
-    ):
-        row = _row_for(rows_cnv, analysis, "chi_square")
-        fisher = _row_for(rows_cnv, analysis, "fisher_exact")
-        extra = (f"  Fisher p = {_p(fisher['p_value'])} "
-                 f"(OR = {_num(fisher['effect'], 3)})" if fisher else "")
-        add(f"  {label:<34s} chi2 = {_num(row.get('statistic'), 1):>9}  df = "
-            f"{str(row.get('df', 'n/a')):>2}  p = {_p(row.get('p_value'))}  "
-            f"V = {_num(row.get('effect'), 3)}{extra}")
-    add("  Complete-array recovery rates:")
-    for label, key in (("chromosome", "chr_all"),
-                       ("assembly_method", "by_method"),
-                       ("phasing", "by_phasing"),
-                       ("superpopulation (hifiasm-only)", "by_superpop")):
-        parts = []
-        for group, counts in qc[key].items():
-            total = sum(counts.values())
-            rate = 100 * counts.get("Complete", 0) / total if total else 0.0
-            parts.append(f"{group} {counts.get('Complete', 0)}/{total} "
-                         f"({rate:.1f}%)")
-        add(f"    {label:<16s} " + "; ".join(parts))
-    hif = _row_for(rows_cnv, "qc_status_by_phasing_hifiasm_only",
-                   "fisher_exact")
-    if hif:
-        add(f"    hifiasm-only trio vs hic Complete recovery: "
-            f"Fisher p = {_p(hif.get('p_value'))} "
-            f"(OR = {_num(hif.get('effect'), 3)})")
-        parts = []
-        for group, counts in qc["by_phasing_hifiasm"].items():
-            total = sum(counts.values())
-            rate = 100 * counts.get("Complete", 0) / total if total else 0.0
-            parts.append(f"{group} {counts.get('Complete', 0)}/{total} "
-                         f"({rate:.1f}%)")
-        add(f"    {'hifiasm phasing':<16s} " + "; ".join(parts))
-    add("")
-    add("Within-individual homologue CNV (paired hap1/hap2 per individual)")
-    hom = rq1["homologs"]
-    for key, label in (("all", "all individuals"),
-                       ("hifiasm", "hifiasm only")):
-        sp = hom["spearman"][key]
-        add(f"  Spearman rho, {label:<15s} N = {_int(sp['n'])}: "
-            f"rho = {_num(sp['rho'], 3)}  p = {_p(sp['p'])}")
-    for key, label in (("trio", "trio: pat(hap1) vs mat(hap2)"),
-                       ("hic", "hic:  hap1 vs hap2")):
-        wx = hom["wilcoxon"][key]
-        add(f"  Wilcoxon signed-rank, {label:<30s} N = {_int(wx['n'])}: "
-            f"p = {_p(wx['p'])}  rank-biserial = "
-            f"{_num(wx['rank_biserial'], 3)}")
-    add("")
-    add("Biological sex (diploid total CNV, Mann-Whitney U)")
-    sex = rq1["sex_mwu"]
-    female = _desc(rows_cnv, "cnv_by_sex", "diploid_total_cnv", "female")
-    male = _desc(rows_cnv, "cnv_by_sex", "diploid_total_cnv", "male")
-    add(f"  female n = {_int(female.get('n_a'))} mean = "
-        f"{_num(female.get('mean_a'))} median = {_num(female.get('median_a'))};"
-        f" male n = {_int(male.get('n_a'))} mean = {_num(male.get('mean_a'))} "
-        f"median = {_num(male.get('median_a'))}")
-    add(f"  Mann-Whitney U = {_num(sex.get('U'), 1)}  "
-        f"p = {_p(sex.get('p'))}  Cliff d = {_num(sex.get('cliffs_delta'), 3)}")
-    add("")
-    add("Sensitivity: all chromosome-assigned arrays (Complete + Truncated)")
-    add(f"  Kruskal-Wallis across chr13/14/15/21/22, "
-        f"N = {_int(rq1['n_assigned_arrays_all_status'])} arrays: "
-        f"H = {_num(rq1['kw_all_assigned_chr'].get('H'), 2)}  "
-        f"p = {_p(rq1['kw_all_assigned_chr'].get('p'))}  "
-        f"epsilon^2 = {_num(rq1['kw_all_assigned_chr'].get('epsilon_sq'), 3)}")
-    add("  (no Complete flank filter; confirms the per-chromosome array-size "
-        "conclusion)")
-    return "\n".join(out)
-
-
-def _desc(rows: list[dict[str, object]], analysis: str, trait: str,
-          label: str) -> dict[str, object]:
-    """Descriptive row for ``(analysis, trait, label)`` (empty dict if absent)."""
-    for row in rows:
-        if (row["analysis"] == analysis and row["trait"] == trait
-                and row["group_a"] == label and row["test"] == "descriptive"):
-            return row
-    return {}
-
-
-def build_rq2_summary(rq2: dict[str, object], boundary: dict[str, object],
-                      rows_sv: list[dict[str, object]]) -> str:
-    """Render the RQ2 half of ``stage4_summary.txt`` (structural heterogeneity)."""
-    out: list[str] = []
-    add = out.append
-    reliable = rq2["n_reliable"] or 1
-    add("")
-    add("-" * 78)
-    add("RQ2  INTRA-ARRAY STRUCTURAL HETEROGENEITY")
-    add("-" * 78)
-    add(f"repeat units            : {_int(rq2['n_units'])} "
-        f"(reliable length {_int(rq2['n_reliable'])}, "
-        f"unreliable {_int(rq2['n_unreliable'])})")
-    add(f"length-shifted units   : {_int(rq2['n_shifted'])}/"
-        f"{_int(rq2['n_reliable'])} = "
-        f"{100 * rq2['n_shifted'] / reliable:.1f} % of reliable units "
-        f"({_int(rq2['n_shifted_flagged'])} carry the raw flag, i.e. "
-        f"{_int(rq2['n_shifted_flagged'] - rq2['n_shifted'])} unreliable)")
-    contraction = _desc(rows_sv, "unit_length_shift", "unit_len", "contraction")
-    expansion = _desc(rows_sv, "unit_length_shift", "unit_len", "expansion")
-    canonical = _desc(rows_sv, "unit_length_shift", "unit_len", "canonical")
-    add(f"  contractions < {SHIFT_MIN:,} bp : {_int(rq2['n_contractions'])} "
-        f"(median {_num(contraction.get('median_a'), 0)} bp)")
-    add(f"  expansions   > {SHIFT_MAX:,} bp : {_int(rq2['n_expansions'])} "
-        f"(median {_num(expansion.get('median_a'), 0)} bp)")
-    add(f"  canonical units       : {_int(rq2['n_canonical'])} "
-        f"(median {_num(canonical.get('median_a'), 0)} bp)")
-    add(f"strand inversions       : {_int(rq2['n_inverted_units'])} units on the "
-        f"'-' strand in {_int(rq2['n_inverted_arrays'])} arrays "
-        f"({_int(rq2['n_fully_inverted'])} fully inverted, "
-        f"{_int(rq2['n_mixed_arrays'])} arrays mix '+' and '-')")
-    add("")
-    add("Length-shift rate by chromosome (reliable units)")
-    add("  chromosome                units  shifted  rate%")
-    for chrom, counts in rq2["by_chr"].items():
-        total = counts["Length shift"] + counts["Canonical"]
-        rate = 100 * counts["Length shift"] / total if total else 0.0
-        add(f"  {chrom:<24s}{total:>8,}{counts['Length shift']:>9,}{rate:>8.1f}")
-    add("Length-shift rate by superpopulation "
-        "(hifiasm-only, reliable units; unassigned excluded)")
-    add("  superpop      units  shifted  rate%")
-    for pop, counts in rq2["by_superpop"].items():
-        total = counts["Length shift"] + counts["Canonical"]
-        rate = 100 * counts["Length shift"] / total if total else 0.0
-        add(f"  {pop:<10s}{total:>8,}{counts['Length shift']:>9,}{rate:>8.1f}")
-    add("  (unit-level chi-square intentionally omitted: units are "
-        "pseudoreplicated")
-    add("   within haplotypes/individuals; use the per-entity rate tests below.)")
-    add("")
-    add("Tests (chi-square unless stated; Fisher exact added for 2x2 tables)")
-    for label, analysis, test in (
-        ("shift rate by chromosome (incl. unassigned)", "shift_by_chromosome",
-         "chi_square"),
-        ("shift rate by chromosome (assigned only)",
-         "shift_by_chromosome_assigned", "chi_square"),
-        ("shift rate by chromosome (assigned, hifiasm-only sensitivity)",
-         "shift_by_chromosome_assigned_hifiasm_only", "chi_square"),
-        ("shift rate by assembly_method", "shift_by_assembly_method",
-         "chi_square"),
-        ("shift rate by phasing", "shift_by_phasing", "chi_square"),
-        ("shift rate by phasing (hifiasm-only sensitivity)",
-         "shift_by_phasing_hifiasm_only", "chi_square"),
-        ("inverted arrays vs Complete/Truncated", "inversion_by_status",
-         "fisher_exact"),
-        ("inverted arrays by chromosome", "inversion_by_chromosome",
-         "chi_square"),
-        ("first vs interior unit shift (Fisher)",
-         "shift_first_vs_interior_unit", "fisher_exact"),
-        ("|dev| first vs interior (Mann-Whitney U)",
-         "deviation_first_vs_interior_unit", "mann_whitney_u"),
-        ("45S vs IGS variance (Levene)", "core_igs_variance", "levene"),
-        ("45S vs IGS distribution (Mann-Whitney U)",
-         "core_igs_variance", "mann_whitney_u"),
-    ):
-        row = _row_for(rows_sv, analysis, test)
-        if not row:
-            add(f"  {label:<46s} n/a")
-            continue
-        if test == "fisher_exact":
-            detail = f"OR = {_num(row.get('effect'), 3)}"
-        else:
-            detail = (f"stat = {_num(row.get('statistic'), 2)}, "
-                      f"effect = {_num(row.get('effect'), 3)}")
-        add(f"  {label:<46s} {detail:<40s} p = {_p(row.get('p_value'))}  "
-            f"n = {_int(row.get('n_a'))}")
-    add("")
-    add("Superpopulation shift-rate tests on independent entities "
-        "(n_shifted / n_reliable)")
-    for key, label in (
-        ("individual", "per individual, all reliable units"),
-        ("haplotype", "per haplotype, all reliable units"),
-        ("individual_complete_only", "per individual, Complete arrays only"),
-        ("haplotype_complete_only", "per haplotype, Complete arrays only"),
-    ):
-        info = rq2["rate_tests"][key]
-        analysis = {
-            "individual": "shift_rate_superpopulation_per_individual",
-            "haplotype": "shift_rate_superpopulation_per_haplotype",
-            "individual_complete_only":
-                "shift_rate_superpopulation_per_individual_complete_only",
-            "haplotype_complete_only":
-                "shift_rate_superpopulation_per_haplotype_complete_only",
-        }[key]
-        n_sig = sum(
-            1 for row in rows_sv
-            if row.get("analysis") == analysis
-            and row.get("test") == "mann_whitney_u"
-            and row.get("significant_bh") == "yes")
-        add(f"  {label} (assigned entities = {_int(info['n_entities'])} "
-            f"of {_int(info['n_entities_total'])} with data)")
-        add(f"    Kruskal-Wallis p = {_p(info.get('p'))}  "
-            f"epsilon^2 = {_num(info.get('epsilon_sq'), 3)}  "
-            f"BH-significant pairs = {n_sig}/10")
-        for pop in SUPERPOPS:
-            values = info["groups"][pop]
-            if not values:
-                continue
-            shifted, total = info["totals"][pop]
-            add(f"    {pop:<4s} n = {len(values):<4d} "
-                f"median rate = {100 * float(np.median(values)):5.1f}%  "
-                f"mean = {100 * float(np.mean(values)):5.1f}%  "
-                f"pooled = {shifted}/{total}")
-    add("")
-    add("Array-position check (three separate groups; arrays with >= 2 units)")
-    for label in ("first_unit", "interior_unit", "last_unit"):
-        counts = boundary["counts"][label]
-        total = counts["Length shift"] + counts["Canonical"]
-        rate = 100 * counts["Length shift"] / total if total else 0.0
-        add(f"  {label:<15s} n = {total:>7,}  shifted = "
-            f"{counts['Length shift']:>7,} ({rate:5.1f}%)  "
-            f"len_method = {boundary['methods'][label]}")
-    add("  first_unit and interior_unit BOTH use next_start -> comparable;")
-    add("  last_unit uses end - start (the final RDNA interval is stretched "
-        "through the IGS).")
-    add("  -> The inflated last-unit rate is a length-estimator artifact, so "
-        "first and last")
-    add("     units are NOT pooled as a single 'boundary' group. The valid "
-        "edge test is")
-    add(f"     first_unit vs interior_unit: Fisher OR = "
-        f"{_num(boundary['fisher'].get('odds_ratio'), 3)}  "
-        f"p = {_p(boundary['fisher'].get('p'))};")
-    add(f"     Mann-Whitney U on |dev|: Cliff d = "
-        f"{_num(boundary['deviation_mwu'].get('cliffs_delta'), 3)}  "
-        f"p = {_p(boundary['deviation_mwu'].get('p'))}")
-    add("")
-    add("45S core vs IGS variance decomposition "
-        "(IGS = unit_len - anchor_len)")
-    core = rq2["core_igs"]
-    for label, key in (("45S core", "anchor"), ("IGS", "igs")):
-        d = core[key]
-        add(f"  {label:<9s} n = {int(d['n']):>7,}  median = "
-            f"{_num(d['median'], 0):>8s}  IQR = {_num(d['q1'], 0)}-"
-            f"{_num(d['q3'], 0)}  mean = {_num(d['mean'], 1)}  "
-            f"SD = {_num(d['sd'], 1)}")
-    lev = core.get("levene", {})
-    add(f"  Levene variance test: W = {_num(lev.get('statistic'), 2)}  "
-        f"p = {_p(lev.get('p'))}  "
-        f"variance ratio IGS/45S = {_num(lev.get('variance_ratio'), 1)}")
-    add(f"  Mann-Whitney U on component lengths: "
-        f"p = {_p(core['mwu'].get('p'))}  Cliff d = "
-        f"{_num(core['mwu'].get('cliffs_delta'), 3)}")
-    add(f"  excluded: {_int(core['n_unreliable'])} unreliable units, "
-        f"{_int(core['n_negative_igs'])} with negative IGS")
-    add("")
-    add("Caveats")
-    add("  * only 568/13,523 arrays (4.2 %) pass both flank checks, so Complete-only")
-    add("    copy numbers are a lower bound rather than a cohort estimate;")
-    add("  * 11,375 arrays cannot be named to a chromosome (shared p-arm/centromere)")
-    add("    and are kept as acrocentric_unassigned in every total;")
-    add("  * inversions (66 units in 11 arrays) are too sparse for per-chromosome")
-    add("    inference - chi-square cells fall below 5 expected counts;")
-    add("  * every superpopulation-stratified test is hifiasm-only: 4/5 verkko")
-    add("    individuals (8/10 haplotypes) are EUR and verkko has almost no")
-    add("    unplaced contigs, so pooling would bias EUR unit counts.  verkko")
-    add("    remains in cohort totals, assembler comparisons and chromosome/")
-    add("    intra-array analyses.  HG005 (2 hifiasm haplotypes, 1 individual)")
-    add("    is unassigned and excluded from the five-population tests;")
-    add("  * chromosome/QC chi-square rows are unit- or array-level and therefore")
-    add("    descriptive (units/arrays within a haplotype are not independent);")
-    add("    superpopulation shift inference uses one rate per individual or")
-    add("    haplotype, never pseudoreplicated unit counts;")
-    add("  * the 45S core and IGS are two components of the SAME unit, so the")
-    add("    Levene/Mann-Whitney p-values in that decomposition are descriptive")
-    add("    (the independence assumption is violated);")
-    add("  * the length-shift rule is Stage 3's +/- 1 kb window around 44,838 bp.")
-    return "\n".join(out)
-
-
-def render_summary(rq1: dict[str, object], qc: dict[str, object],
-                   rq2: dict[str, object], boundary: dict[str, object],
-                   rows_cnv: list[dict[str, object]],
-                   rows_sv: list[dict[str, object]],
-                   run_ids: str = "") -> str:
-    """Full ``stage4_summary.txt`` text (RQ1 report + RQ2 report)."""
-    return "\n".join([
-        build_summary(rq1, qc, rows_cnv, run_ids),
-        build_rq2_summary(rq2, boundary, rows_sv),
-        "",
-    ])
-
-
-# --------------------------------------------------------------------------- #
-# CLI
-# --------------------------------------------------------------------------- #
 def _self_test() -> int:
     """Assert the statistical helpers on synthetic data (``--self-test``)."""
     checks: list[bool] = []
@@ -2101,9 +1517,9 @@ def _self_test() -> int:
     check("contingency chi2 p < 0.001",
           float(table2.rows[-2]["p_value"]) < 1e-3, True)
 
-    check("unit_class inversion",
+    check("unit_class reverse_orientation",
           unit_class({"strand": "-", "len_reliable": "True",
-                      "length_shifted": "False"}), "Inversion")
+                      "length_shifted": "False"}), "Reverse")
     check("unit_class length shift",
           unit_class({"strand": "+", "len_reliable": "True",
                       "length_shifted": "True"}), "Length shift")
@@ -2232,6 +1648,7 @@ def main(argv: list[str] | None = None) -> int:
         description="Stage 4A -- rDNA CNV/QC (RQ1) and structural (RQ2) statistics")
     parser.add_argument("--units", type=Path, default=UNITS_TABLE)
     parser.add_argument("--arrays", type=Path, default=ARRAY_TABLE)
+    parser.add_argument("--tasks", type=Path, default=config.QC_DIR / "batch_tasks.tsv")
     parser.add_argument("--cnv", type=Path, default=CNV_TABLE)
     parser.add_argument("--out-dir", type=Path, default=config.TABLES_DIR)
     parser.add_argument("--self-test", action="store_true",
@@ -2241,24 +1658,36 @@ def main(argv: list[str] | None = None) -> int:
         return _self_test()
 
     units, arrays, cnv = load_tables(args.units, args.arrays, args.cnv)
-    ids = sorted({row.get("run_id", "") for row in arrays} - {""})
-    if len(ids) > 4:
-        run_ids = f"{len(ids)} stage3 task dirs ({ids[0]} .. {ids[-1]})"
-    else:
-        run_ids = ",".join(ids)
+    from src.cohort_report import render_summary, sensitivity
+    from src.qc_and_assign import validate_cohort, cnv_rows
+    tasks = read_tsv(args.tasks)
+    validate_cohort(tasks, units, arrays)
+    if not cnv or cnv_rows(arrays, cnv[0]["run_id"]) != cnv:
+        raise ValueError("Inconsistent CNV table. Rebuild the cohort merge")
     print(f"loaded units={len(units):,} arrays={len(arrays):,} cnv={len(cnv):,}")
 
     cnv_stats = StatTable()
     sv_stats = StatTable()
     rq1 = analyse_rq1(units, arrays, cnv, cnv_stats)
-    qc = analyse_qc_rates(arrays, cnv_stats)
+    sensitivity(cnv_stats, arrays, cnv, ACRO, bh_adjust, tasks)
+    # Pool uncertain calls only for binary recovery (Complete vs all other).
+    recovery = [dict(r, status="Noncomplete" if r["status"] != "Complete" else "Complete")
+                for r in arrays]
+    analyse_qc_rates(recovery, cnv_stats)
     rq2 = analyse_rq2(units, arrays, sv_stats)
     boundary = analyse_boundaries(units, arrays, sv_stats)
 
+    methods = {a["qc_method"] for a in arrays}
+    if len(methods) != 1:
+        raise ValueError("Mixed QC methods in cohort")
+    for row in cnv_stats.rows + sv_stats.rows:
+        if row["analysis"].startswith(("qc_status_", "shift_by_", "reverse_by_", "shift_first_")):
+            row["notes"] += ";descriptive_only;clustered_observations"
+        if methods not in ({"local_flanks_v2"}, {"independent_flanks_v3"}):
+            row["notes"] += ";PROVISIONAL_historical_contig"
     n_cnv = cnv_stats.write(args.out_dir / STATS_CNV_TABLE.name)
     n_sv = sv_stats.write(args.out_dir / STATS_SV_TABLE.name)
-    summary = render_summary(rq1, qc, rq2, boundary, cnv_stats.rows,
-                             sv_stats.rows, run_ids)
+    summary = render_summary(arrays, cnv, rq1, rq2, boundary, cnv_stats.rows + sv_stats.rows)
     (args.out_dir / SUMMARY_TXT.name).write_text(summary + "\n")
 
     print(f"wrote {args.out_dir / STATS_CNV_TABLE.name} ({n_cnv} rows)")

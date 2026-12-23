@@ -36,7 +36,7 @@
 # IDEMPOTENT: a task whose results/bed/<tag>.done exists exits 0 immediately, so
 #   a rerun only processes missing/failed tasks. Use FORCE=1 to redo a task.
 #   An ABSENT .rev.bed next to a valid .fwd.bed with exit=0 means rev_units = 0
-#   (publish() skips 0-byte files; andro exits 0 when it finds no unit) -- see
+#   (legacy runs skipped 0-byte files; andro exits 0 when it finds no unit) -- see
 #   src/coords.py Rule 4. It is NOT a failure.
 #
 # SUBMIT (the human runs qsub; the agent never does):
@@ -173,7 +173,7 @@ atomic_put() {  # atomic_put <src> <dst>  (same-dir rename: readers never see ha
 publish() {  # copy the lightweight products back into the project
     local rc=0 f
     for f in "$OUTDIR/${TAG}.fwd.bed" "$OUTDIR/${TAG}.rev.bed"; do
-        [ -s "$f" ] || continue                     # 0-byte => 0 units (Rule 4)
+        [ -f "$f" ] || : > "$f"  # publish explicit empty passes
         if atomic_put "$f" "$BEDDIR/$(basename "$f")"; then
             echo "[$(date -u +%H:%M:%S)] published results/bed/$(basename "$f")"
         else
@@ -232,7 +232,7 @@ cleanup() {
     local code=$?
     echo "[$(date -u +%H:%M:%S)] cleanup (exit=$code state=$EXIT_STATE)"
     case "$EXIT_STATE" in
-        ok)   publish || { echo "WARNING: publish incomplete" >&2; code=1; } ;;
+        ok)   : ;;
         fail) write_failed_marker "$FAILED_STEP" "$code" ;;
         skip) : ;;
     esac
@@ -384,6 +384,7 @@ if [ "$SCREEN_RC" -eq 3 ]; then
     # Exit 3 = no rDNA windows at all. A legitimate (if surprising) result:
     # record 0/0 units instead of failing the task, so the batch does not stall.
     echo "[$(date -u +%H:%M:%S)] no rDNA windows for $TAG -> 0 forward / 0 reverse units"
+    publish || exit 4
     write_done_marker 0 0 0 0
     EXIT_STATE="ok"
     exit 0
@@ -447,6 +448,7 @@ echo " windows / window bp    : $N_WINDOWS / $WINDOW_BP"
 echo " scratch usage          : $(du -sh "$STAGE" 2>/dev/null | cut -f1)"
 echo "--------------------------------------------------------------"
 
+publish || exit 4
 write_done_marker "$FWD_UNITS" "$REV_UNITS" "$N_WINDOWS" "$WINDOW_BP"
 EXIT_STATE="ok"
 echo "[$(date -u +%H:%M:%S)] $TAG finished OK"

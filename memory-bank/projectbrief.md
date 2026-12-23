@@ -1,5 +1,19 @@
 # Project Brief — Human 45S rDNA Tandem Repeat Characterization (HPRC, MetaCentrum)
 
+> Current cohort update, December 15. The CIGAR run is complete. Use
+> src.merge_cohort for independent_flanks_v3. Complete describes local flank
+> recovery independent of chromosome confidence. See activeContext.md for
+> final counts and interpretation. This supersedes older workflow notes.
+
+
+## Revision of 2026-12-15 (supersedes conflicting details below)
+
+Interpret copy counts as assembly-derived. Distinguish orientation candidates
+from verified structural variation. Haplotype names imply parental origin only
+when phasing metadata support it. Report Ambiguous separately in D3. The
+primary population comparisons use individuals, with paired chromosome tests.
+
+
 > **Status:** Active · **Horizon:** 1-week semestral project (PV269) · **Last updated:** 2026-12-01
 
 ## 1. One-sentence goal

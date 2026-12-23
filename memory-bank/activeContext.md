@@ -1,3 +1,26 @@
+# 2026-12-15 | Completed cohort and independent flank QC
+
+The user completed the pilot and remaining 461 CIGAR mapping tasks. Keep the
+raw local_flanks_v2 shards unchanged. The production merge is now
+`python3 -m src.merge_cohort`. It validates the shards then separates flank
+recovery from chromosome confidence. Use results/tables and results/figures,
+including the regenerated reverse-orientation dotplot. The review preview and
+older counts are obsolete. No additional cluster work is required for this revision.
+
+The 13,521 arrays include 345 Complete (2,206 units), 13,176 Truncated and
+zero Ambiguous. Chromosome confidence is anchored for 646, tentative for 335
+and unresolved for 12,540. Only 22 Complete have anchored labels. The primary
+chr field excludes tentative calls. Exploratory within-haplotype comparisons
+average differences per person, with and without tentative calls. Neither
+set has BH-significant pairs. Avoid interpreting sparse recovery as absence.
+No scheduler submissions by the agent. Run bash scripts/diagnostics/test_local.sh
+for five module self-tests and nine regression tests.
+
+## Archived context through December 13
+
+The earlier decisions and numbers below are historical. The sections above
+and the revised README take precedence.
+
 # Active Context — Where we are RIGHT NOW
 
 > Last updated: **2026-12-13** (Stage 4 **audited**: every superpopulation analysis is now **hifiasm-only primary** (450 assigned haplotypes / 225 individuals; HG005's 2 haplotypes / 1 individual unassigned), while verkko stays in cohort totals, assembler comparisons and chromosome/intra-array analyses; a runtime guard now refuses to mix `next_start` with the `end_minus_start` last-unit estimator; **PBS profile fixed**: SGE `-cwd` removed, `scripts/qsub_retry.sh` added, `logs/` auto-created, 1 job/s + 1 status check/s throttling, `restart-times: 3`; stats self-test 38/38, figure self-test 19/19, full 462+462 DAG dry-run clean. Nothing is waiting for a cluster job.)

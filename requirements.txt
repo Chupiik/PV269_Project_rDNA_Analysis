@@ -1,0 +1,6 @@
+# Stage 3/4 analysis, tested with Python 3.14.7.
+# Keep the separate andro and Snakemake environments described in README.md.
+numpy==2.5.4
+scipy==1.18.1
+matplotlib==3.11.2
+biopython==1.88

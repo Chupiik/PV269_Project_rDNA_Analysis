@@ -1,59 +1,11 @@
 #!/usr/bin/env python3
-"""Stage 3: assembly QC (Complete/Truncated) + T2T-CHM13 chromosome assignment.
+"""Stage 3: array-specific junction coverage and chromosome assignment.
 
-Pipeline position
------------------
-Stage 2 produced ``results/bed/<tag>.{fwd,rev}.bed`` for all 462 haplotypes;
-``src.parse_bed`` lifted them into ``results/tables/units_master.tsv`` (one row
-per repeat unit, full-contig coordinates, true lengths).  This module takes the
-**arrays** of that table, plus a ``minimap2 -x asm5`` PAF of the haplotype's
-rDNA-positive contigs against T2T-CHM13, and answers two questions per array.
-
-1. **Completeness.**  Reference landmarks per acrocentric chromosome come from
-   ``src.config`` (derived by ``scripts/diagnostics/define_chm13_arrays.py``):
-
-   ============  =========================================================
-   ``DJ``        ``[array_start - 380 kb, array_start)`` -- telomeric flank
-   ``PJ``        ``[array_end, array_end + 207 kb)``     -- centromeric flank
-   ============  =========================================================
-
-   An array is ``Complete`` when the contig aligns across **both** flanks on the
-   same chromosome (>= ``FLANK_COVER_MIN`` of each interval covered); otherwise
-   ``Truncated``, with the reason recorded (contig edge inside the array, missing
-   flank, no CHM13 alignment at all).
-
-2. **Chromosome.**  The five acrocentric p-arms and their centromeres are shared
-   between chr13/14/15/21/22, so sequence there cannot name the chromosome --
-   which is exactly why a contig can be ``Complete`` yet unassignable.  Only an
-   alignment that leaves the shared region does: a **high-MAPQ** block
-   (``>= QARM_ANCHOR_MIN_MAPQ``, ``>= QARM_ANCHOR_MIN_LEN`` bp) lying centromeric
-   of the PJ (``tstart >= pj_end``) is chromosome-specific, i.e. unique q-arm
-   (or proximal q-arm) sequence.  Without such an anchor the array is labelled
-   ``acrocentric_unassigned`` and kept in the totals.
-
-Outputs
--------
-``results/tables/array_qc.tsv``    one row per array (this module writes per-task
-                                   shards to ``results/qc/array_qc/<tag>.*`` and
-                                   ``--merge`` concatenates them)
-``results/tables/cnv_summary.tsv`` copy-number summaries at four scopes:
-                                   ``array``, ``haplotype_chr``, ``haplotype``,
-                                   ``diploid_chr``, ``diploid``
-
-Usage
------
-    # one haplotype (this is what scripts/03_map_and_qc.pbs calls)
-    python3 -m src.qc_and_assign --tag HG00097_hap1 --paf <tag>.paf
-
-    # after the array finished
-    python3 -m src.qc_and_assign --merge
-
-    # local logic test, no data needed
-    python3 -m src.qc_and_assign --self-test
-
-The PAF is read column-wise (qname, qstart, qend, strand, tname, tstart, tend,
-n_match, aln_block_len, mapq); ``--cs``/CIGAR tags are NOT used, so minimap2 can
-run without them (that is what keeps the Stage 3 peak RSS well below 16 GB).
+Use minimap2 -c -x asm5 PAF records. Project aligned blocks onto the
+contig regions flanking each physical array, limited by neighbouring arrays.
+Complete requires both flank thresholds on one chromosome and orientation.
+Ambiguous flags conflicting or unresolved evidence. Chromosome naming
+requires a q-arm anchor. Merge paired task shards before calculating diploids.
 """
 
 from __future__ import annotations
@@ -93,7 +45,7 @@ ARRAY_QC_COLUMNS = [
     "mean_unit_len", "canonical_units", "length_shifted_units",
     "status", "reason", "chr", "array_best_chr",
     "dj_covered", "pj_covered", "dj_frac", "pj_frac",
-    "qarm_anchor_len", "qarm_anchor_mapq", "best_chr", "best_chr_aln_bp",
+    "qarm_anchor_len", "qarm_anchor_mapq", "best_chr", "best_chr_aln_bp", "qc_method",
 ]
 
 #: Columns of ``results/tables/cnv_summary.tsv``.
@@ -101,8 +53,8 @@ CNV_COLUMNS = [
     "run_id",
     "scope", "sample_id", "hap", "chr", "contig", "array_id",
     "superpopulation", "population_abbreviation", "sex", "phasing",
-    "assembly_method",
-    "n_arrays", "n_arrays_complete", "n_arrays_truncated",
+    "assembly_method", "n_haplotypes_observed",
+    "n_arrays", "n_arrays_complete", "n_arrays_truncated", "n_arrays_ambiguous",
     "n_units", "n_units_complete", "array_bp", "mean_unit_len",
     "canonical_units", "length_shifted_units",
 ]
@@ -122,6 +74,7 @@ class Alignment:
     matches: int
     block_len: int
     mapq: int
+    cigar: str = ""
 
     @property
     def chr(self) -> str | None:
@@ -169,14 +122,16 @@ def read_units(path: Path, tag: str | None = None) -> list[dict[str, str]]:
 
 
 def collect_arrays(rows: list[dict[str, str]]) -> list[Array]:
-    """Aggregate per-unit rows into arrays (one per tag/contig/strand/array_id)."""
-    grouped: dict[tuple[str, str, str, str], list[dict[str, str]]] = {}
+    """Aggregate per-unit rows into arrays (one per tag/contig/array_id)."""
+    grouped: dict[tuple[str, str, str], list[dict[str, str]]] = {}
     for row in rows:
-        key = (row["tag"], row["contig"], row["strand"], row["array_id"])
+        key = (row["tag"], row["contig"], row["array_id"])
         grouped.setdefault(key, []).append(row)
 
     arrays: list[Array] = []
-    for (tag, contig, strand, array_id), members in sorted(grouped.items()):
+    for (tag, contig, array_id), members in sorted(grouped.items()):
+        strands = {m["strand"] for m in members}
+        strand = next(iter(strands)) if len(strands) == 1 else "mixed"
         first = members[0]
         reliable = [m for m in members if m["len_reliable"] == "True"]
         arrays.append(
@@ -208,13 +163,11 @@ def collect_arrays(rows: list[dict[str, str]]) -> list[Array]:
 def read_paf(path: Path) -> dict[str, list[Alignment]]:
     """``{query: [Alignment, ...]}`` from a ``minimap2`` PAF file."""
     by_query: dict[str, list[Alignment]] = {}
-    if not path.is_file():
-        return by_query
     with open(path) as fh:
         for line in fh:
             f = line.rstrip("\n").split("\t")
             if len(f) < 12:
-                continue
+                raise ValueError(f"Malformed PAF in {path}")
             by_query.setdefault(f[0], []).append(
                 Alignment(
                     query=f[0],
@@ -227,6 +180,7 @@ def read_paf(path: Path) -> dict[str, list[Alignment]]:
                     matches=int(f[9]),
                     block_len=int(f[10]),
                     mapq=int(f[11]),
+                    cigar=next((x[5:] for x in f[12:] if x.startswith("cg:Z:")), ""),
                 )
             )
     return by_query
@@ -268,26 +222,72 @@ def landmarks(chrom: str) -> dict[str, int]:
     }
 
 
-def classify(array: Array, alignments: list[Alignment]) -> dict[str, str]:
-    """Decide ``status`` (Complete/Truncated) and ``chr`` for one array."""
-    # ---- flank coverage per chromosome -----------------------------------
-    best_chrom, best_flank_score = "", -1.0
-    flank: dict[str, tuple[float, float]] = {}
-    for chrom in config.ACROCENTRIC_CHROMS:
-        marks = landmarks(chrom)
-        on_chrom = [a for a in alignments if a.chr == chrom]
-        if not on_chrom:
-            continue
-        dj = interval_cover(on_chrom, marks["dj_start"], marks["dj_end"])
-        pj = interval_cover(on_chrom, marks["pj_start"], marks["pj_end"])
-        dj_frac = dj / (marks["dj_end"] - marks["dj_start"])
-        pj_frac = pj / (marks["pj_end"] - marks["pj_start"])
-        flank[chrom] = (dj_frac, pj_frac)
-        score = dj_frac + pj_frac
-        if score > best_flank_score:
-            best_chrom, best_flank_score = chrom, score
+def aligned_blocks(aln):
+    """Yield target and forward-query bounds of gap-free aligned blocks."""
+    if not aln.cigar:
+        if aln.matches == aln.block_len == aln.query_end - aln.query_start == aln.target_end - aln.target_start:
+            yield aln.target_start, aln.target_end, aln.query_start, aln.query_end
+        return
+    reverse = aln.strand == "-"
+    q = aln.query_end if reverse else aln.query_start
+    t = aln.target_start
+    offset = 0
+    for match in re.finditer(r"(\d+)([MIDN=X])", aln.cigar):
+        if match.start() != offset:
+            raise ValueError("Invalid PAF CIGAR")
+        offset = match.end()
+        size, op = int(match[1]), match[2]
+        q2 = q if op in "DN" else q + (-size if reverse else size)
+        t2 = t if op == "I" else t + size
+        if op in "M=X":
+            yield t, t2, min(q, q2), max(q, q2)
+        q, t = q2, t2
+    if (offset != len(aln.cigar) or t != aln.target_end
+            or q != (aln.query_start if reverse else aln.query_end)):
+        raise ValueError("PAF CIGAR disagrees with alignment bounds")
 
-    dj_frac, pj_frac = flank.get(best_chrom, (0.0, 0.0))
+
+def flank_support(array, alignments, lower, upper):
+    """Count aligned bases on opposite sides, bounded by neighbouring arrays."""
+    from dataclasses import replace
+    support = {}
+    unresolved = False
+    for aln in alignments:
+        if not aln.chr or aln.query_end <= lower or aln.query_start >= upper:
+            continue
+        marks = landmarks(aln.chr)
+        if aln.target_end <= marks["dj_start"] or aln.target_start >= marks["pj_end"]:
+            continue
+        pair = support.setdefault((aln.chr, aln.strand), [[], []])
+        found = False
+        for t, end, q, qe in aligned_blocks(aln):
+            found = True
+            if end <= marks["dj_start"] or t >= marks["pj_end"]:
+                continue
+            for side, (lo, hi) in enumerate(((lower, array.start), (array.end, upper))):
+                left, right = max(q, lo), min(qe, hi)
+                if right <= left:
+                    continue
+                rev = aln.strand == "-"
+                start = t + (qe - right if rev else left - q)
+                pair[side ^ rev].append(replace(aln, target_start=start,
+                                                target_end=start + right - left))
+        unresolved |= not found and not aln.cigar
+    scores = {}
+    for key, (dj, pj) in support.items():
+        m = landmarks(key[0])
+        scores[key] = (interval_cover(dj, m["dj_start"], m["dj_end"]) /
+                       (m["dj_end"] - m["dj_start"]),
+                       interval_cover(pj, m["pj_start"], m["pj_end"]) /
+                       (m["pj_end"] - m["pj_start"]))
+    return scores, unresolved
+
+
+def classify(array: Array, alignments: list[Alignment], lower=0, upper=None) -> dict[str, str]:
+    scores, unresolved = flank_support(array, alignments, lower, upper or array.contig_len or array.end)
+    winners = [k for k, v in scores.items() if min(v) >= FLANK_COVER_MIN]
+    best = max(scores, key=lambda k: (k in winners, sum(scores[k])), default=("", ""))
+    dj_frac, pj_frac = scores.get(best, (0.0, 0.0))
 
     # ---- completeness ----------------------------------------------------
     reasons: list[str] = []
@@ -306,6 +306,7 @@ def classify(array: Array, alignments: list[Alignment]) -> dict[str, str]:
     status = "Complete" if complete else "Truncated"
 
     # ---- chromosome assignment (unique sequence centromeric of the PJ) ---
+    anchors = set()
     anchor_chrom, anchor_len, anchor_mapq = "", 0, 0
     for chrom in config.ACROCENTRIC_CHROMS:
         marks = landmarks(chrom)
@@ -316,9 +317,28 @@ def classify(array: Array, alignments: list[Alignment]) -> dict[str, str]:
                 continue
             if aln.block_len < config.QARM_ANCHOR_MIN_LEN:
                 continue
+            if (aln.strand == "+" and aln.query_start < array.end
+                    or aln.strand == "-" and aln.query_end > array.start):
+                continue
+            anchors.add((chrom, aln.strand))
             if aln.block_len > anchor_len:
                 anchor_chrom, anchor_len, anchor_mapq = chrom, aln.block_len, aln.mapq
+    conflicts = []
+    if unresolved:
+        conflicts.append("missing_base_alignment")
+    if len(winners) > 1:
+        conflicts.append("multiple_flank_pairs")
+    if len(anchors) > 1:
+        conflicts.append("multiple_qarm_anchors")
+    if winners and anchors and best not in anchors:
+        conflicts.append("flank_anchor_disagreement")
     chrom_assignment = anchor_chrom or config.UNASSIGNED_LABEL
+    if len(anchors) > 1 or (winners and anchors and best not in anchors):
+        chrom_assignment = config.UNASSIGNED_LABEL
+    if conflicts:
+        if not any(reason.endswith("_edge") for reason in reasons):
+            status, complete = "Ambiguous", False
+        reasons.extend(conflicts)
     if complete and not anchor_chrom:
         reasons.append("shared_p_arm_centromere_only")
 
@@ -354,6 +374,7 @@ def classify(array: Array, alignments: list[Alignment]) -> dict[str, str]:
         "qarm_anchor_mapq": str(anchor_mapq),
         "best_chr": best_chr,
         "best_chr_aln_bp": str(aln_bp.get(best_chr, 0)),
+        "qc_method": "local_flanks_v2",
     }
 
 
@@ -361,8 +382,12 @@ def qc_rows(tag: str, arrays: list[Array],
             paf: dict[str, list[Alignment]], run_id: str) -> list[dict[str, str]]:
     """One ``array_qc`` row per array, with the classification attached."""
     rows: list[dict[str, str]] = []
-    for array in arrays:
-        verdict = classify(array, paf.get(array.contig, []))
+    ordered = sorted(arrays, key=lambda a: (a.contig, a.start))
+    for i, array in enumerate(ordered):
+        lower = ordered[i-1].end if i and ordered[i-1].contig == array.contig else 0
+        upper = (ordered[i+1].start if i+1 < len(ordered)
+                 and ordered[i+1].contig == array.contig else array.contig_len)
+        verdict = classify(array, paf.get(array.contig, []), lower, upper)
         row = {
             "run_id": run_id,
             "sample_id": array.sample_id,
@@ -396,7 +421,7 @@ def _empty_bucket(scope: str, sample_id: str, hap: str, chrom: str,
         **{key: meta.get(key, "") for key in
            ("superpopulation", "population_abbreviation", "sex", "phasing",
             "assembly_method")},
-        "n_arrays": 0, "n_arrays_complete": 0, "n_arrays_truncated": 0,
+        "n_arrays": 0, "n_arrays_complete": 0, "n_arrays_truncated": 0, "n_arrays_ambiguous": 0,
         "n_units": 0, "n_units_complete": 0, "array_bp": 0,
         "canonical_units": 0, "length_shifted_units": 0,
     }
@@ -406,7 +431,8 @@ def _add(bucket: dict[str, object], row: dict[str, str]) -> None:
     bucket["n_arrays"] += 1
     complete = row["status"] == "Complete"
     bucket["n_arrays_complete"] += 1 if complete else 0
-    bucket["n_arrays_truncated"] += 0 if complete else 1
+    bucket["n_arrays_truncated"] += int(row["status"] == "Truncated")
+    bucket["n_arrays_ambiguous"] += int(row["status"] == "Ambiguous")
     bucket["n_units"] += int(row["n_units"])
     bucket["n_units_complete"] += int(row["n_units"]) if complete else 0
     bucket["array_bp"] += int(row["unit_bp"])
@@ -414,7 +440,7 @@ def _add(bucket: dict[str, object], row: dict[str, str]) -> None:
     bucket["length_shifted_units"] += int(row["length_shifted_units"])
 
 
-def cnv_rows(qc: list[dict[str, str]], run_id: str) -> list[dict[str, str]]:
+def cnv_rows(qc: list[dict[str, str]], run_id: str, *, cohort=True) -> list[dict[str, str]]:
     """Copy-number summaries at the array / haplotype / diploid / chromosome levels."""
     buckets: dict[tuple[str, str, str, str, str, str], dict[str, object]] = {}
 
@@ -439,15 +465,23 @@ def cnv_rows(qc: list[dict[str, str]], run_id: str) -> list[dict[str, str]]:
                     row["array_id"]), row)
         _add(bucket("haplotype_chr", sample, hap, chrom, meta), row)
         _add(bucket("haplotype", sample, hap, "ALL", meta), row)
+        if not cohort:
+            continue
         _add(bucket("diploid_chr", sample, "diploid", chrom, meta), row)
         _add(bucket("diploid", sample, "diploid", "ALL", meta), row)
 
+    observed = {}
+    for row in qc:
+        observed.setdefault((row["sample_id"], row["chr"]), set()).add(row["hap"])
+        observed.setdefault((row["sample_id"], "ALL"), set()).add(row["hap"])
     scope_order = {"array": 0, "haplotype_chr": 1, "haplotype": 2,
                    "diploid_chr": 3, "diploid": 4}
     rows: list[dict[str, str]] = []
     for key in sorted(buckets, key=lambda k: (scope_order[k[0]], k[1], k[2], k[3],
                                               k[4], k[5])):
         data = buckets[key]
+        data["n_haplotypes_observed"] = (len(observed[key[1], key[3]])
+                                         if key[0].startswith("diploid") else 1)
         n_units = int(data["n_units"])
         rows.append(
             {
@@ -470,15 +504,66 @@ def write_tsv(rows: list[dict[str, str]], columns: list[str], path: Path) -> Non
         writer.writerows(rows)
 
 
-def merge_shards(shard_dir: Path = SHARD_DIR,
-                 out_dir: Path = config.TABLES_DIR) -> tuple[int, int]:
-    """Concatenate the per-task shards into ``<out_dir>/{array_qc,cnv_summary}.tsv``."""
-    qc_all: list[dict[str, str]] = []
-    cnv_all: list[dict[str, str]] = []
-    for path in sorted(shard_dir.glob("*.array_qc.tsv")):
-        qc_all.extend(_read_tsv(path))
-    for path in sorted(shard_dir.glob("*.cnv_summary.tsv")):
-        cnv_all.extend(_read_tsv(path))
+def validate_cohort(tasks, units, qc):
+    """Reject partial cohorts, duplicated array keys and stale unit summaries."""
+    expected = {r["tag"]: (r["sample_id"], r["hap"]) for r in tasks}
+    samples = {sample for sample, hap in expected.values()}
+    if (not tasks or len(expected) != len(tasks) or len(tasks) != 2 * len(samples)
+            or set(expected.values()) != {(s, h) for s in samples for h in ("hap1", "hap2")}):
+        raise ValueError("Expected one task for each hap1 and hap2 per sample")
+    if set(expected) != {u["tag"] for u in units}:
+        raise ValueError("Missing or unexpected unit tags. Zero-hit samples require review")
+    def key(r):
+        if expected.get(r["tag"]) != (r["sample_id"], r["hap"]):
+            raise ValueError("Task identity mismatch")
+        return r["tag"], r["contig"], r["array_id"]
+
+    indices = {}
+    for unit in units:
+        indices.setdefault(key(unit), []).append(int(unit["unit_index"]))
+    if any(sorted(v) != list(range(len(v))) for v in indices.values()):
+        raise ValueError("Duplicated or missing unit index")
+    reference = {}
+    for array in collect_arrays(units):
+        row = qc_rows(array.tag, [array], {}, "")[0]
+        reference[key(row)] = row
+    if len(qc) != len(reference) or {key(r) for r in qc} != set(reference):
+        raise ValueError("Duplicate, missing or unexpected physical array")
+    metadata = {}
+    for row in qc:
+        identity = tuple(row[k] for k in ("superpopulation", "assembly_method", "sex", "phasing"))
+        if metadata.setdefault(row["sample_id"], identity) != identity:
+            raise ValueError(f"Inconsistent metadata for {row['sample_id']}")
+        match = reference[key(row)]
+        if any(row[k] != match[k] for k in ARRAY_QC_COLUMNS[1:ARRAY_QC_COLUMNS.index("status")]):
+            raise ValueError(f"Stale array summary {key(row)}")
+        if row["status"] not in {"Complete", "Truncated", "Ambiguous"}:
+            raise ValueError("Unknown QC status")
+
+
+def merge_shards(shard_dir: Path = SHARD_DIR, out_dir: Path = config.TABLES_DIR,
+                 tasks_path=config.QC_DIR / "batch_tasks.tsv",
+                 units_path=config.TABLES_DIR / "units_master.tsv") -> tuple[int, int]:
+    tasks = _read_tsv(tasks_path)
+    tags = {r["tag"] for r in tasks}
+    for suffix in (".array_qc.tsv", ".cnv_summary.tsv", ".done"):
+        if {p.name for p in shard_dir.glob("*" + suffix)} != {t + suffix for t in tags}:
+            raise ValueError(f"Missing or unexpected {suffix} files")
+    qc_all = []
+    for tag in sorted(tags):
+        shard = _read_tsv(shard_dir / f"{tag}.array_qc.tsv")
+        marker = _read_tsv(shard_dir / f"{tag}.done")
+        if (not shard or len(marker) != 1 or marker[0]["tag"] != tag
+                or marker[0]["task_exit"] != "0" or int(marker[0]["n_arrays"]) != len(shard)
+                or int(marker[0]["n_units"]) != sum(int(r["n_units"]) for r in shard)
+                or any(r["tag"] != tag or r.get("qc_method") != "local_flanks_v2" for r in shard)):
+            raise ValueError(f"Incomplete or obsolete QC shard for {tag}")
+        expected = cnv_rows(shard, shard[0]["run_id"], cohort=False)
+        if expected != _read_tsv(shard_dir / f"{tag}.cnv_summary.tsv"):
+            raise ValueError(f"Inconsistent CNV shard for {tag}")
+        qc_all.extend(shard)
+    validate_cohort(tasks, read_units(units_path), qc_all)
+    cnv_all = cnv_rows(qc_all, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
     write_tsv(qc_all, ARRAY_QC_COLUMNS, out_dir / ARRAY_QC_TABLE.name)
     write_tsv(cnv_all, CNV_COLUMNS, out_dir / CNV_TABLE.name)
     return len(qc_all), len(cnv_all)
@@ -504,7 +589,8 @@ def summarise(qc: list[dict[str, str]]) -> str:
         "Stage 3 / array_qc.tsv",
         f"  arrays                : {total:>6}",
         f"  Complete              : {complete:>6}  ({100 * complete / total if total else 0:.1f} %)",
-        f"  Truncated             : {total - complete:>6}",
+        f"  Truncated             : {sum(r['status'] == 'Truncated' for r in qc):>6}",
+        f"  Ambiguous             : {sum(r['status'] == 'Ambiguous' for r in qc):>6}",
         f"  chromosome assigned   : {assigned:>6}",
         f"  {config.UNASSIGNED_LABEL:<21} : {unassigned:>6}",
         f"  units (all/complete)  : {units:>6} / {units_complete}",
@@ -635,9 +721,11 @@ def run_task(tag: str, paf_path: Path, units_path: Path, shard_dir: Path,
              run_id: str) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     """Classify every array of one haplotype and return ``(qc, cnv)`` rows."""
     arrays = collect_arrays(read_units(units_path, tag))
+    if not arrays:
+        raise ValueError(f"No unit observations for {tag}")
     paf = read_paf(paf_path)
     qc = qc_rows(tag, arrays, paf, run_id)
-    return qc, cnv_rows(qc, run_id)
+    return qc, cnv_rows(qc, run_id, cohort=False)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -649,6 +737,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="per-unit table from `python3 -m src.parse_bed`")
     parser.add_argument("--shard-dir", type=Path, default=SHARD_DIR,
                         help=f"per-task output directory (default: {SHARD_DIR})")
+    parser.add_argument("--tasks", type=Path, default=config.QC_DIR / "batch_tasks.tsv")
     parser.add_argument("--merge", action="store_true",
                         help="merge all shards into results/tables/{array_qc,cnv_summary}.tsv")
     parser.add_argument("--out-dir", type=Path, default=config.TABLES_DIR,
@@ -664,7 +753,7 @@ def main(argv: list[str] | None = None) -> int:
         return _self_test()
 
     if args.merge:
-        n_qc, n_cnv = merge_shards(args.shard_dir, args.out_dir)
+        n_qc, n_cnv = merge_shards(args.shard_dir, args.out_dir, args.tasks, args.units)
         print(f"merged {n_qc} array_qc rows -> {args.out_dir / ARRAY_QC_TABLE.name}")
         print(f"merged {n_cnv} cnv rows      -> {args.out_dir / CNV_TABLE.name}")
         print(summarise(_read_tsv(args.out_dir / ARRAY_QC_TABLE.name)))

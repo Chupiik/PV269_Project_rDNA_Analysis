@@ -25,7 +25,7 @@ with whole-assembly alignment to characterize, across 231 HPRC individuals
 - **Copy-number variation (CNV):** repeat counts per chromosome, per haplotype
   and per diploid individual.
 - **Intra-array structural heterogeneity:** units deviating from the canonical
-  length (IGS indels, truncated units) and strand-orientation flips.
+  length (candidate contractions and expansions) and mixed-strand candidates.
 - **Chromosome and ancestry stratification:** differences between acrocentric
   chromosomes and between the AFR, AMR, EAS, EUR and SAS superpopulations.
 
@@ -45,10 +45,9 @@ annotation files are excluded by `.gitignore`.
 
 ## Pipeline
 
-The analysis is organized as a four-stage Snakemake workflow (`Snakefile`,
+The analysis is organized as a five-stage Snakemake workflow (`Snakefile`,
 `config/snakemake.yaml`, `profiles/metacentrum/`). All workflow paths are
-anchored at `workflow.basedir`, so a clone runs from any directory without path
-edits.
+anchored at `workflow.basedir`. Run from the checkout root with the site paths configured.
 
 1. **Manifest and task table (local).** Resolve the real assembly file names
    from the assembly index and build one task per haplotype
@@ -60,12 +59,16 @@ edits.
    space and the two passes are merged with a `strand` column.
 3. **Parsing, chromosome assignment and QC (cluster + local).** Parse the BED
    output into a unified per-unit table, align contigs to T2T-CHM13
-   (`minimap2 -x asm5`) to assign acrocentric chromosomes, and classify every
+   (`minimap2 -c -x asm5`) to assign acrocentric chromosomes, and classify every
    array by its junction coverage.
 4. **Statistics and figures (local).** Copy-number and structural-variant
    profiling with Kruskal–Wallis, Mann–Whitney U (Benjamini–Hochberg FDR),
-   chi-square and Fisher exact tests; generation of the QC, CNV and intra-array
-   figures.
+   paired Wilcoxon chromosome comparisons and descriptive contingency tables.
+   Figures cover QC, observed copy counts and intra-array variation.
+
+5. **Sequence-level structural variation (local).** Compare bounded intergenic
+   spacers with KY962518-ROT and examine changes of orientation in the original
+   assembly coordinates. See [Stage 5 methods and limitations](docs/structural.md).
 
 ### Why two `andro` passes?
 
@@ -73,51 +76,85 @@ edits.
 `KY962518-ROT`; a reverse-complemented array yields zero rows, even with
 `--partial`. Every window is therefore annotated twice and the results are
 merged with an explicit strand flag. A forward-only run would systematically
-underestimate copy number and make inversion analysis impossible.
+underestimate copy number and obscure orientation changes.
 
 ### Array QC
 
-Arrays are classified from the coverage of the proximal junction (PJ, ~207 kb,
-centromere side) and distal junction (DJ, ~380 kb, telomere side):
+An array is identified by `(tag, contig, array_id)`. Both strands participate
+in the same genomic spacing rule. Mixed arrays retain individual unit orientations.
+Their lengths are excluded from shift tests because anchors change orientation.
 
-- **Complete** — both flanks covered; the array is bounded and its copy number
-  is reliable.
-- **Truncated** — one or both flanks missing; copy number is a lower bound.
-- **acrocentric_unassigned** — the contig maps only to shared acrocentric
-  p-arm/centromeric sequence, so no single chromosome can be assigned. These
-  arrays remain in cohort totals but are excluded from per-chromosome tests.
+Stage 3 projects aligned CIGAR blocks to the query regions on either side of the
+array, bounded by adjacent arrays. DJ and PJ must each cover at least 50% of
+the corresponding reference flank on the same chromosome and orientation.
 
-## Results
+- **Complete** passes both checks away from contig edges. Collapse inside the
+  array remains possible.
+- **Truncated** indicates an edge or insufficient evidence for both flanks.
+- **Ambiguous** indicates unresolved base-level flank evidence away from edges.
+- **Chromosome confidence** is assessed independently. The primary `chr` field
+  requires a compatible q-arm anchor. For competing anchors, agreement of the
+  highest summed contig alignment and array overlap labels gives a tentative
+  `chr_candidate` only when there is no recorded flank conflict or multiple
+  flank pair. These signals share alignments and cannot verify each other.
+  Other unassigned calls remain unresolved.
 
-All products are generated under `results/` (git-ignored):
+## Results and limitations
 
-| Output | Contents |
-|---|---|
-| `results/tables/units_master.tsv` | Per-unit annotation (50,895 units) with coordinates, strand, length and structural flags |
-| `results/tables/array_qc.tsv` | Per-array QC, chromosome assignment and flank coverage (13,523 arrays) |
-| `results/tables/cnv_summary.tsv` | Copy number per array, haplotype and diploid individual |
-| `results/tables/stats_cnv.tsv`, `stats_sv.tsv` | Statistical test results for CNV and structural heterogeneity |
-| `results/tables/stage4_summary.txt` | Full text report of the Stage 4 analysis |
-| `results/figures/` | `figA_assembly_qc`, `figB_cnv_distributions`, `figC_intra_array_waterfall` (PNG + PDF), optional `dotplots/` |
+All 462 mapping tasks completed with CIGAR evidence on December 15.
+The local cohort merge applies `independent_flanks_v3` to those saved shards.
+It retains the original classification in `mapping_status` and separates
+flank reasons from `chr_reason`. This recovers 317 additional flank-supported
+arrays. Of the 345 Complete arrays, 22 have anchored chromosome labels,
+40 have tentative labels and 283 remain unresolved.
 
-Headline findings:
+| Cohort measurement | Result |
+|---|---:|
+| Complete arrays / units on these arrays | 345 / 2,206 |
+| Truncated / Ambiguous arrays | 13,176 / 0 |
+| Anchored / tentative / unresolved arrays | 646 / 335 / 12,540 |
+| Annotated units | 50,895 |
+| Physical arrays | 13,521 |
+| Haplotypes / individuals | 462 / 231 |
+| Median assembled counts per haplotype / individual | 109 / 215 |
+| Reverse-oriented units / arrays containing them | 66 / 11 |
+| Mixed-strand candidates | 2 |
+| Length-shifted among retained units | 17,524 / 50,880 (34.44%) |
 
-- Median copy number is **109 units per haplotype** (range 5–259) and **215 per
-  diploid individual** (range 15–445).
-- Only **568 of 13,523 arrays (4.2 %)** pass both flank checks, so
-  Complete-array copy numbers are a lower bound rather than a cohort estimate.
-- **34.4 %** of reliably measured units are length-shifted, mostly contractions;
-  the IGS is far more variable than the 45S core (variance ratio ≈ 673).
-- 66 units on the `-` strand were found in 11 arrays; no array mixes `+` and
-  `-` units.
-- Total copy number differs between superpopulations (EUR highest in the
-  hifiasm-only tests), as do per-individual length-shift rates.
+Orientation does not establish a biological inversion. Last-unit lengths use
+a different estimator and are reported separately for position comparisons.
+Observed counts can be affected by assembly collapse, fragmentation and
+chromosome assignment.
 
-Important interpretation notes: chromosome- and superpopulation-stratified
-tests use one value per haplotype or individual to avoid pseudoreplication;
-superpopulation tests are hifiasm-only because 4 of 5 verkko individuals are
-EUR; `acrocentric_unassigned` arrays are kept in totals but excluded from
-chromosome tests.
+Population inference uses diploid counts and individual shift rates for assigned
+hifiasm samples (225 individuals). The unadjusted population omnibus test for
+diploid counts gives p = 0.028. These are associations, sensitive to assembly
+and sampling differences. Haplotype distributions are descriptive.
+
+Strict diploid comparisons require both haplotypes for both chromosomes,
+leaving at most six individuals per pair. Exploratory comparisons pair observed
+chromosomes within each haplotype and average those differences per individual.
+Anchored calls give 6–63 individuals per pair. Adding tentative candidates gives
+41–90. Neither analysis detected a pair after BH adjustment within each set of
+ten comparisons. Sparse, selective recovery limits interpretation. Missing assignments are unknown. A zero Complete count
+means no observed array passed QC. Check `n_haplotypes_observed` before using
+`diploid_chr` rows. Coverage metadata were unavailable in the manifest.
+
+### Outputs
+
+The production workflow writes `units_master.tsv`, `array_qc.tsv`,
+`cnv_summary.tsv`, `stats_cnv.tsv`, `stats_sv.tsv` and `stage4_summary.txt`
+under `results/tables/`, with PNG/PDF plots in `results/figures/`.
+The historical `results/review/` preview is obsolete. To test and reproduce
+the final cohort from existing mapping shards locally:
+
+```bash
+bash scripts/diagnostics/test_local.sh
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+python3 -m src.merge_cohort
+python3 -m src.stats_profile
+python3 -m src.plot_figures --skip-dotplots
+```
 
 ## Repository layout
 
@@ -137,10 +174,9 @@ logs/, tmp/                     runtime logs and scratch (git-ignored)
 
 Requirements:
 
-- Python 3 with `numpy`, `pandas`, `scipy`, `statsmodels`, `matplotlib`,
-  `seaborn` and `biopython`
+- Python 3.14.7 with the analysis packages pinned in `requirements.txt`
 - `andro` 0.3 in a project-local virtual environment (`.envs/andro`)
-- `minimap2`, `bedtools` and `samtools`
+- `minimap2` (configured module 2.22), `bedtools` and `samtools`
 - Snakemake 7.32.4 (or the 6.15.1 cluster module)
 - PBS Pro for the two cluster stages; `src/config.py` and
   `config/snakemake.yaml` hold the site-specific tool and data paths
@@ -182,21 +218,15 @@ $SMK --profile profiles/metacentrum           # run all missing stages
 $SMK --profile profiles/metacentrum dotplots  # optional representative dotplots
 ```
 
-The heavy rules target per-haplotype completion markers
-(`results/bed/<tag>.done`, `results/qc/array_qc/<tag>.done`), so finished jobs
-are not repeated. PBS submission goes through `scripts/qsub_retry.sh`, which
-creates `logs/` and retries transient Kerberos/PBS failures; submission is
-throttled to 1 job/s and 1 status check/s with `restart-times: 3`. See
-`docs/snakemake.md` for the DAG, the clean-checkout bootstrap, PBS resource
-settings and dry-run/DAG validation.
+The default workflow tracks both strand BEDs, markers, QC shards, scripts
+and reference inputs. Legacy annotations can be used as frozen inputs with
+`--config reuse_beds=true` after confirming the original assembly and reference
+provenance. This mode checks marker identities, success, file sizes and parsed counts.
+See [workflow documentation](docs/snakemake.md) before scheduling a rebuild.
 
-## Scope and limitations
+The bundled KY962518-ROT FASTA has SHA-256
+`9223429b8499582253bbb197c159ea96409be11c2c10d4dc79ff141910591a77`.
+External assembly files are read-only and distributed separately.
 
-- Read-level (BAM) rDNA estimation, methylation, non-human organisms, de novo
-  array assembly and fine IGS sub-repeat mapping are out of scope.
-- Complete-array copy number is a lower bound because most arrays are truncated
-  in current assemblies.
-- Inversions are sparse (66 units in 11 arrays), too few for per-chromosome
-  inference.
-- Unit-level tests are descriptive where units are not independent; inference
-  uses per-haplotype or per-individual summaries.
+Read-level estimation, methylation, de novo assembly, non-human organisms and
+fine IGS sub-repeat mapping are out of scope.

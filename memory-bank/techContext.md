@@ -1,5 +1,19 @@
 # Tech Context — Environment, Versions & Exact CLI Reference
 
+> Current cohort update, December 15. The CIGAR run is complete. Use
+> src.merge_cohort for independent_flanks_v3. Complete describes local flank
+> recovery independent of chromosome confidence. See activeContext.md for
+> final counts and interpretation. This supersedes older workflow notes.
+
+
+## Revision of 2026-12-15 (supersedes conflicting details below)
+
+See requirements.txt for the tested analysis stack. Stage 3 now requests
+minimap2 CIGAR, so historical resource figures need pilot confirmation.
+Local diagnostics and provisional results are documented in activeContext.md.
+Use dry runs only. Never submit cluster jobs from an agent.
+
+
 > All facts below were **verified on the login node `skirit.grid.cesnet.cz` on 2026-12-01** by read-only probes
 > (`scripts/diagnostics/probe_*.sh` → `logs/probe_*.txt`). Re-run the probes if the environment changes.
 

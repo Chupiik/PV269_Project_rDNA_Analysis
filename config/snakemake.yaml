@@ -1,14 +1,12 @@
 # =============================================================================
 # config/snakemake.yaml -- paths, tool locations and per-rule resources for the
-# reproducible 4-stage 45S rDNA workflow (Snakefile + profiles/metacentrum/).
+# reproducible 5-stage 45S rDNA workflow (Snakefile + profiles/metacentrum/).
 #
 # Workflow paths are RELATIVE to workflow.basedir (the directory containing the
 # Snakefile), which the Snakefile resolves to an absolute PROJECT root.  A fresh
 # clone therefore writes into its own results/ and logs/ without edits here.
 # Only external tool installations and the shared READ-ONLY data directory are
-# absolute (see src/config.py).  The heavy rules target the *existing*
-# completion markers (results/bed/<tag>.done and results/qc/array_qc/<tag>.done),
-# so a dry run on the finished workspace schedules 0 Stage 2 / Stage 3 jobs.
+# absolute (see src/config.py). See docs/snakemake.md for historical BED reuse.
 # =============================================================================
 
 # ---- Snakemake itself (checked on skirit, 2026-12-12) -----------------------
@@ -37,7 +35,7 @@ inputs:
 # ---- Rule resources ---------------------------------------------------------
 # mem_mb / scratch_mb are MiB (PBS `mem=...mb`, `scratch_local=...mb`);
 # walltime is HH:MM:SS.  Stage 2 = scripts/02_andro_array.pbs sizing,
-# Stage 3 = scripts/03_map_and_qc.pbs sizing (minimap2 peaks at 14.0 GB).
+# Stage 3 = scripts/03_map_and_qc.pbs sizing (historical peak without CIGAR 14 GB).
 threads:
   annotate_rdna: 2
   map_and_qc: 4

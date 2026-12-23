@@ -1,46 +1,8 @@
 #!/usr/bin/env python3
-"""Stage 4B: publication-grade figures for the 45S rDNA characterisation.
+"""Stage 4B: assembly QC, observed CNV distributions and array waterfalls.
 
-Pipeline position
------------------
-Consumes exactly the tables written by Stage 3 (``src/qc_and_assign.py``) and
-Stage 4A (``src/stats_profile.py``) and re-derives nothing that Stage 3 already
-decided:
-
-``results/tables/units_master.tsv``  unit classes (``strand``, ``length_shifted``)
-``results/tables/array_qc.tsv``      ``Complete``/``Truncated`` + chromosome call
-``results/tables/cnv_summary.tsv``   copy number at the Stage 3 scopes
-``results/tables/stats_cnv.tsv``     RQ1 p-values annotated onto the figures
-``results/tables/stats_sv.tsv``      RQ2 p-values annotated onto the figures
-
-p-values are **read from the Stage 4A tables** (never recomputed here), so a
-figure caption and ``stats_cnv.tsv`` can never disagree.
-
-Outputs (300 dpi PNG + vector PDF) in ``results/figures/``
----------------------------------------------------------
-``figA_assembly_qc``        stacked Complete/Truncated proportions per
-                            acrocentric chromosome (+ unassigned) and Complete
-                            recovery by ``assembly_method`` and ``phasing``
-                            (+ hifiasm-only trio/hic Fisher annotation)
-``figB_cnv_distributions``  hifiasm-only haploid/diploid superpopulation
-                            violins (N = 450 assigned haplotypes / 225
-                            individuals; HG005's 2 unassigned haplotypes noted)
-                            and all-assembler Complete-array copy number by
-                            chromosome, with inner boxplots and Kruskal-Wallis p
-``figC_intra_array_waterfall``  intra-array unit-class waterfall for all 568
-                            Complete arrays + unit-length distribution around
-                            the 44,838 bp ``KY962518-ROT`` reference (+ the
-                            first-vs-interior ``next_start`` control test)
-``dotplots/``               ``andro -p ref`` self-vs-reference dotplots for
-                            2-3 hand-picked Complete arrays (tiny slices)
-
-Usage
------
-    export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-    python3 -m src.plot_figures                 # A, B, C + dotplots
-    python3 -m src.plot_figures --skip-dotplots # figures only
-    python3 -m src.plot_figures --only-dotplots # dotplots only
-    python3 -m src.plot_figures --self-test     # logic self-test, no data
+Only diploid population comparisons receive inferential labels in Figure B.
+Historical QC previews carry a visible warning. Dotplots are optional.
 """
 
 from __future__ import annotations
@@ -69,7 +31,7 @@ if __package__ in (None, ""):  # allow `python3 src/plot_figures.py`
     from src.stats_profile import (  # type: ignore[no-redef]
         ACRO, ARRAY_TABLE, CANON, CNV_TABLE, SHIFT_MAX, SHIFT_MIN,
         STATS_CNV_TABLE, STATS_SV_TABLE, SUPERPOPS, UNITS_TABLE,
-        complete_array_units, diploid_totals, read_tsv, unit_class,
+        complete_array_units, cohort_diploids, read_tsv, unit_class,
         units_with_context, wilson_ci,
     )
 else:
@@ -77,7 +39,7 @@ else:
     from .stats_profile import (
         ACRO, ARRAY_TABLE, CANON, CNV_TABLE, SHIFT_MAX, SHIFT_MIN,
         STATS_CNV_TABLE, STATS_SV_TABLE, SUPERPOPS, UNITS_TABLE,
-        complete_array_units, diploid_totals, read_tsv, unit_class,
+        complete_array_units, cohort_diploids, read_tsv, unit_class,
         units_with_context, wilson_ci,
     )
 
@@ -91,11 +53,11 @@ DPI = 300
 MAX_DOTPLOT_SPAN = 500_000
 
 #: Unit classes, in plotting order (``Unreliable`` only exists in 11 units).
-UNIT_CLASSES = ("Canonical", "Length shift", "Inversion", "Unreliable")
+UNIT_CLASSES = ("Canonical", "Length shift", "Reverse", "Unreliable")
 CLASS_COLORS = {
     "Canonical": "#3B6FB6",     # blue
     "Length shift": "#E08214",  # orange
-    "Inversion": "#7B52AB",     # purple
+    "Reverse": "#7B52AB",     # purple
     "Unreliable": "#CFCFCF",    # grey
 }
 STATUS_COLORS = {"Complete": "#3B6FB6", "Truncated": "#D9D9D9"}
@@ -186,15 +148,7 @@ def stat_p(rows: list[dict[str, str]], analysis: str, test: str,
 #: place so ``--self-test`` and ``main`` can prove that ``stats_cnv.tsv`` /
 #: ``stats_sv.tsv`` satisfy every lookup (zero missing-key warnings).
 STAT_KEYS: tuple[tuple[str, str, str], ...] = (
-    ("qc_status_by_chromosome_assigned", "chi_square", ""),
-    ("qc_status_by_assembly_method", "chi_square", ""),
-    ("qc_status_by_phasing", "chi_square", ""),
-    ("qc_status_by_phasing_hifiasm_only", "fisher_exact", ""),
-    ("cnv_superpopulation", "kruskal_wallis", "haploid_total_cnv"),
     ("cnv_superpopulation", "kruskal_wallis", "diploid_total_cnv"),
-    ("cnv_chromosome_complete_only", "kruskal_wallis", "complete_array_cnv"),
-    ("cnv_chromosome_all_assigned_sensitivity", "kruskal_wallis",
-     "array_cnv_all_assigned"),
     ("shift_by_chromosome_assigned", "chi_square", ""),
     ("shift_first_vs_interior_unit", "fisher_exact", ""),
 )
@@ -216,12 +170,11 @@ def violin_with_box(ax: plt.Axes, groups: list[list[float]], labels: list[str],
                     box_width: float = 0.14) -> None:
     """Draw violins (no extrema) with a white inner box and median line.
 
-    Matplotlib-only on purpose: the cohort is 462 haplotypes / 231 individuals /
-    568 arrays, so KDE bandwidth is stable without seaborn (which the repo does
-    not use anywhere else).  ``n`` is appended to each tick label.
+    Tick labels include all groups and their observed sample sizes.
     """
     usable = [(i, values) for i, values in enumerate(groups) if values]
     if not usable:
+        ax.text(0.5, 0.5, "No observations", ha="center")
         return
     positions = [i + 1 for i, _ in usable]
     data = [values for _, values in usable]
@@ -245,10 +198,10 @@ def violin_with_box(ax: plt.Axes, groups: list[list[float]], labels: list[str],
                                    edgecolor="black", linewidth=0.6, zorder=4))
         ax.plot([position - box_width / 2, position + box_width / 2],
                 [median, median], color="black", lw=1.0, zorder=5)
-    ax.set_xticks(positions)
+    ax.set_xticks(range(1, len(groups)+1))
     # sample size lives in the tick label: never collides with the panel title
     ax.set_xticklabels([f"{labels[i]}\n(n={len(values):,})"
-                        for (i, values) in usable])
+                        for i, values in enumerate(groups)])
     ax.set_xlim(0.4, len(groups) + 0.6)
     ax.margins(y=0.06)
 
@@ -290,7 +243,7 @@ def _num(value: object, digits: int = 1) -> str:
 def fig_a_status_by_chromosome(arrays: list[dict[str, str]]) -> dict[str, dict[str, int]]:
     """``{group: {"Complete": n, "Truncated": n}}`` for the QC groups of Figure A."""
     groups = ACRO + (config.UNASSIGNED_LABEL,)
-    counts = {group: {"Complete": 0, "Truncated": 0} for group in groups}
+    counts = {group: {"Complete": 0, "Truncated": 0, "Ambiguous": 0} for group in groups}
     for row in arrays:
         if row["chr"] in counts:
             counts[row["chr"]][row["status"]] += 1
@@ -303,7 +256,7 @@ def fig_a_recovery_rates(arrays: list[dict[str, str]]) -> dict[str, dict[str, in
     for factor in ("assembly_method", "phasing"):
         for row in arrays:
             key = f"{factor}:{row[factor]}"
-            bucket = out.setdefault(key, {"Complete": 0, "Truncated": 0})
+            bucket = out.setdefault(key, {"Complete": 0, "Truncated": 0, "Ambiguous": 0})
             bucket[row["status"]] += 1
     return out
 
@@ -321,12 +274,15 @@ def figure_a(arrays: list[dict[str, str]], stats_cnv: list[dict[str, str]],
     groups = list(by_chr)
     complete = np.array([by_chr[g]["Complete"] for g in groups], dtype=float)
     truncated = np.array([by_chr[g]["Truncated"] for g in groups], dtype=float)
-    total = complete + truncated
+    total = complete + truncated + np.array([by_chr[g]["Ambiguous"] for g in groups])
     frac = np.divide(complete, total, out=np.zeros_like(complete), where=total > 0)
     x = np.arange(len(groups))
     ax1.bar(x, frac, width=0.66, color=STATUS_COLORS["Complete"],
             edgecolor="black", linewidth=0.5, label="Complete", zorder=2)
-    ax1.bar(x, 1.0 - frac, bottom=frac, width=0.66,
+    other = np.divide(truncated, total, out=np.zeros_like(total), where=total > 0)
+    ax1.bar(x, np.maximum(0, (total > 0) - frac - other), bottom=frac + other,
+            width=0.66, color="#E5A649", label="Ambiguous", zorder=2)
+    ax1.bar(x, other, bottom=frac, width=0.66,
             color=STATUS_COLORS["Truncated"], edgecolor="black", linewidth=0.5,
             label="Truncated", zorder=2)
     for i, group in enumerate(groups):
@@ -346,12 +302,8 @@ def figure_a(arrays: list[dict[str, str]], stats_cnv: list[dict[str, str]],
     ax1.set_ylabel("proportion of tandem arrays")
     ax1.set_ylim(0, 1.10)
     ax1.set_yticks(np.arange(0, 1.01, 0.25))
-    chi = lookup_stat(stats_cnv, "qc_status_by_chromosome_assigned", "chi_square")
-    ax1.set_title("a  Complete (blue) vs Truncated (grey) arrays per chromosome\n"
-                  f"all assemblers; {p_label(chi.get('p_value', 'nan'))} between "
-                  f"assigned chromosomes (chi-square, Cramer's V = "
-                  f"{_num(chi.get('effect'), 2)})",
-                  loc="left")
+    ax1.set_title("a  Flank recovery by anchored chromosome\n"
+                  "Blue = Complete, grey = Truncated, amber = Ambiguous", loc="left")
 
     # ---- panel 2: recovery by assembly_method / phasing -------------------
     order = [key for key in ("assembly_method:hifiasm", "assembly_method:verkko",
@@ -362,7 +314,7 @@ def figure_a(arrays: list[dict[str, str]], stats_cnv: list[dict[str, str]],
     values, lows, highs, ns = [], [], [], []
     for key in order:
         counts = by_rate[key]
-        n = counts["Complete"] + counts["Truncated"]
+        n = sum(counts.values())
         rate = 100 * counts["Complete"] / n if n else 0.0
         lo, hi = wilson_ci(counts["Complete"], n)
         values.append(rate)
@@ -388,16 +340,10 @@ def figure_a(arrays: list[dict[str, str]], stats_cnv: list[dict[str, str]],
                         Patch(facecolor=CLASS_COLORS["Length shift"],
                               label="Phasing")],
                title="Factor", loc="upper right")
-    method_p = stat_p(stats_cnv, "qc_status_by_assembly_method", "chi_square")
-    phasing_p = stat_p(stats_cnv, "qc_status_by_phasing", "chi_square")
-    hifiasm_phasing_p = stat_p(stats_cnv,
-                               "qc_status_by_phasing_hifiasm_only",
-                               "fisher_exact")
-    ax2.set_title("b  Complete-array recovery by assembly method and phasing\n"
-                  f"all arrays (verkko retained): method {p_label(method_p)}; "
-                  f"phasing {p_label(phasing_p)} (chi-square, Wilson 95 % CI)\n"
-                  f"hifiasm-only trio vs hic: Fisher {p_label(hifiasm_phasing_p)}",
-                  loc="left")
+    ax2.set_title("b  Recovery by assembly and phasing\n"
+                  "Descriptive proportions with nominal Wilson intervals", loc="left")
+    if any(r.get("qc_method") not in {"local_flanks_v2", "independent_flanks_v3"} for r in arrays):
+        fig.suptitle("PROVISIONAL | Historical contig-level QC", color="#993300")
     return save(fig, "figA_assembly_qc", out_dir)
 
 
@@ -419,7 +365,7 @@ def figure_b(arrays: list[dict[str, str]], cnv: list[dict[str, str]],
     # in panel c (chromosome-level) and in the cohort totals, but 8/10 are EUR
     # with almost no unplaced contigs, so pooling them would bias EUR CNV.
     haplo_hif = [row for row in haplo if row["assembly_method"] == "hifiasm"]
-    diplo_hif = diploid_totals(haplo_hif)
+    diplo_hif = [r for r in cohort_diploids(cnv) if r["assembly_method"] == "hifiasm"]
     complete = [row for row in arrays
                 if row["status"] == "Complete" and row["chr"] in ACRO]
     fig, axes = plt.subplots(1, 3, figsize=(11.0, 3.9), layout="constrained")
@@ -439,37 +385,39 @@ def figure_b(arrays: list[dict[str, str]], cnv: list[dict[str, str]],
         (axes[2], [[float(row["n_units"]) for row in complete if row["chr"] == chrom]
                    for chrom in ACRO], list(ACRO),
          [CHR_COLORS[c] for c in ACRO], "copy number of Complete arrays",
-         "c  Complete-array copy number (all assemblers)",
+         "c  Complete arrays with anchored chromosome",
          "cnv_chromosome_complete_only", "complete_array_cnv", None, ""),
     )
     for (ax, groups, labels, colors, ylabel, title, analysis, trait,
          n_total_entities, entity) in panels:
-        violin_with_box(ax, groups, labels, colors)
-        ax.set_ylabel(ylabel)
-        p_value = stat_p(stats_cnv, analysis, "kruskal_wallis", trait)
-        if not math.isfinite(p_value):
-            p_value = kruskal_p(groups)
-        total_n = sum(len(values) for values in groups)
-        if analysis == "cnv_superpopulation":
-            n_unassigned = n_total_entities - total_n
-            # Short lines: long single-line titles overlap neighbouring panels.
-            scope = (f"N = {total_n:,} assigned {entity}; "
-                     f"{n_total_entities:,} total, {n_unassigned:,} unassigned")
-            test_line = (f"Kruskal-Wallis {p_label(p_value)}; "
-                         "AFR/AMR/EAS/EUR/SAS")
-            extra = ""
+        if trait == "complete_array_cnv":
+            # Very few confidently anchored arrays. Show every observation
+            # and spread repeated counts horizontally without random jitter.
+            from collections import Counter
+            for i, values in enumerate(groups):
+                for value, n in Counter(values).items():
+                    offsets = (np.arange(n) - (n - 1) / 2) * min(0.13, 0.72 / n)
+                    ax.scatter(i + offsets, [value] * n, color=colors[i], s=20,
+                               edgecolor="black", linewidth=0.4)
+            ax.set_xticks(range(len(labels)), [f"{k}\n(n={len(v)})"
+                                               for k, v in zip(labels, groups)])
+            ax.set_xlim(-0.5, len(labels) - 0.5)
+            ax.set_ylim(bottom=0)
         else:
-            scope = f"N = {total_n:,} Complete arrays"
-            test_line = f"Kruskal-Wallis {p_label(p_value)}"
-            s_row = lookup_stat(stats_cnv,
-                                "cnv_chromosome_all_assigned_sensitivity",
-                                "kruskal_wallis", "array_cnv_all_assigned")
-            s_p = stat_p(stats_cnv,
-                         "cnv_chromosome_all_assigned_sensitivity",
-                         "kruskal_wallis", "array_cnv_all_assigned")
-            extra = (f"\nall-assigned sensitivity {p_label(s_p)} "
-                     f"(N = {_num(s_row.get('n_a'), 0)})")
+            violin_with_box(ax, groups, labels, colors)
+        ax.set_ylabel(ylabel)
+        total_n = sum(map(len, groups))
+        scope = f"N = {total_n:,} Complete arrays"
+        if analysis == "cnv_superpopulation":
+            scope = f"N = {total_n:,} assigned {entity} ({n_total_entities-total_n} excluded)"
+        test_line = "Descriptive distribution"
+        extra = ""
+        if trait == "diploid_total_cnv":
+            p = stat_p(stats_cnv, analysis, "kruskal_wallis", trait)
+            test_line = f"Kruskal-Wallis {p_label(p)}"
         ax.set_title(f"{title}\n{scope}\n{test_line}{extra}", loc="left")
+    if any(r.get("qc_method") not in {"local_flanks_v2", "independent_flanks_v3"} for r in arrays):
+        fig.suptitle("PROVISIONAL | Historical contig-level QC", color="#993300")
     return save(fig, "figB_cnv_distributions", out_dir)
 
 
@@ -499,7 +447,14 @@ def figure_c(units: list[dict[str, str]], arrays: list[dict[str, str]],
              stats_sv: list[dict[str, str]],
              out_dir: Path = FIG_DIR) -> list[Path]:
     """Waterfall of unit classes across Complete arrays + unit-length density."""
-    pairs = complete_array_units(units, arrays)
+    # Only the waterfall needs neighbours. Keep all units for the histogram.
+    pairs = [(array, members) for array, members in complete_array_units(units, arrays)
+             if len(members) >= 2]
+    if not pairs:
+        fig, ax = plt.subplots()
+        ax.axis("off")
+        ax.text(0.5, 0.5, "No complete multi-copy arrays available", ha="center")
+        return save(fig, "figC_intra_array_waterfall", out_dir)
     codes, spans, max_units = unit_class_matrix(pairs)
     masked = np.ma.masked_less(codes, 0)
     cmap = ListedColormap([CLASS_COLORS[name] for name in UNIT_CLASSES])
@@ -511,39 +466,31 @@ def figure_c(units: list[dict[str, str]], arrays: list[dict[str, str]],
         gridspec_kw={"width_ratios": [3.1, 0.75, 1.5]})
     # ---- panel 1: waterfall ------------------------------------------------
     ax1.imshow(masked, aspect="auto", origin="lower", cmap=cmap, norm=norm,
-               interpolation="nearest")
-    ax1.set_xlabel("repeat unit index within the array")
-    ax1.set_ylabel(f"Complete arrays (n = {len(pairs):,}), shortest \u2192 longest")
-    ax1.set_xlim(-0.5, max_units - 0.5)
-    ax1.set_ylim(-0.5, len(pairs) - 0.5)
-    ax1.set_xticks(np.arange(0, max_units, max(1, max_units // 12)))
+               interpolation="nearest",
+               extent=(0.5, max_units + 0.5, 0.5, len(pairs) + 0.5))
+    ax1.set_xlabel("Copy position within the array")
+    ax1.set_ylabel(f"Complete multi-copy arrays (n = {len(pairs):,})")
+    ax1.set_xticks(np.arange(1, max_units + 1, max(1, max_units // 12)))
     ax1.spines["right"].set_visible(True)
     ax1.legend(handles=[Patch(facecolor=CLASS_COLORS[name], label=name)
                         for name in UNIT_CLASSES],
                loc="upper left", bbox_to_anchor=(1.01, 1.0), ncol=1)
     n_units_complete = int(sum(len(members) for _, members in pairs))
-    n_shift = int((codes == UNIT_CLASSES.index("Length shift")).sum())
-    n_inv = int((codes == UNIT_CLASSES.index("Inversion")).sum())
-    shift_p = stat_p(stats_sv, "shift_by_chromosome_assigned", "chi_square")
-    shift_hif_p = stat_p(
-        stats_sv, "shift_by_chromosome_assigned_hifiasm_only", "chi_square")
-    position_p = stat_p(stats_sv, "shift_first_vs_interior_unit",
-                        "fisher_exact")
-    ax1.set_title("a  Intra-array unit classes, Complete arrays (all assemblers)\n"
-                  f"{n_units_complete:,} units: {n_shift:,} length-shifted "
-                  f"({100 * n_shift / max(n_units_complete, 1):.1f} %), "
-                  f"{n_inv:,} inverted\n"
-                  f"assigned-chromosome shift: unit-level chi-square "
-                  f"{p_label(shift_p)} (hifiasm-only {p_label(shift_hif_p)}); "
-                  "units not independent\n"
-                  f"first vs interior (both next_start): unit-level Fisher "
-                  f"{p_label(position_p)}; last uses end-start (not pooled)",
+    mixed_lengths = sum(
+        len({unit["length_shifted"] for unit in members
+             if unit["len_reliable"] == "True"}) == 2
+        for _, members in pairs
+    )
+    ax1.set_title("a  Length variation within complete multi-copy arrays\n"
+                  f"{n_units_complete:,} copies across {len(pairs):,} arrays\n"
+                  f"{mixed_lengths:,} arrays ({mixed_lengths / len(pairs):.1%}) "
+                  "contain both standard and shifted lengths",
                   loc="left")
 
     # ---- panel 2: array span strip (shares the waterfall rows) ------------
-    ranks = np.arange(len(spans)) + 0.5
+    ranks = np.arange(1, len(spans) + 1)
     ax2.barh(ranks, spans / 1000.0, height=1.0, color="#9E9E9E", linewidth=0)
-    ax2.set_ylim(-0.5, len(pairs) - 0.5)
+    ax2.set_ylim(ax1.get_ylim())
     ax2.set_xlabel("array span (kb)")
     ax2.set_yticks([])
     ax2.spines["left"].set_visible(False)
@@ -586,6 +533,8 @@ def figure_c(units: list[dict[str, str]], arrays: list[dict[str, str]],
                   f"{np.median(lengths):,.0f} bp; {outside:,} units outside plot",
                   loc="left")
     ax3.ticklabel_format(axis="x", style="plain", useOffset=False)
+    if any(r.get("qc_method") not in {"local_flanks_v2", "independent_flanks_v3"} for r in arrays):
+        fig.suptitle("PROVISIONAL | Historical contig-level QC", color="#993300")
     return save(fig, "figC_intra_array_waterfall", out_dir)
 
 
@@ -602,7 +551,7 @@ def pick_exemplars(units: list[dict[str, str]], arrays: list[dict[str, str]],
                    max_span: int = MAX_DOTPLOT_SPAN
                    ) -> dict[str, tuple[dict[str, str], list[dict[str, str]],
                                         int, dict[str, int]]]:
-    """Choose one canonical, one length-shifted and one inverted Complete array.
+    """Choose one canonical, one length-shifted and one reverse-oriented Complete array.
 
     All three must be ``Complete`` (so the unit table is trustworthy) and fit in
     ``max_span`` bp (``andro`` dotplots cost O(span^2); 500 kb keeps them tiny).
@@ -611,7 +560,7 @@ def pick_exemplars(units: list[dict[str, str]], arrays: list[dict[str, str]],
       smallest span (the "textbook" array);
     * ``length_shift`` -- maximal fraction of length-shifted units, then most
       shifted units, then smallest span (IGS length polymorphism);
-    * ``inversion``    -- most ``-`` strand units, then smallest span (whole-array
+    * ``reverse``    -- most ``-`` strand units, then smallest span (whole-array
       orientation flip).
     """
     scored = []
@@ -637,10 +586,10 @@ def pick_exemplars(units: list[dict[str, str]], arrays: list[dict[str, str]],
     if shifted:
         picks["length_shift"] = shifted[0]
 
-    inverted = [item for item in compact if item[3].get("Inversion", 0) >= 1]
-    inverted.sort(key=lambda item: (-item[3]["Inversion"], item[2], item[0]["tag"]))
-    if inverted:
-        picks["inversion"] = inverted[0]
+    reverse_arrays = [item for item in compact if item[0]["strand"] == "-" and item[3].get("Reverse", 0) >= 1]
+    reverse_arrays.sort(key=lambda item: (-item[3]["Reverse"], item[2], item[0]["tag"]))
+    if reverse_arrays:
+        picks["reverse"] = reverse_arrays[0]
     return picks
 
 
@@ -669,19 +618,19 @@ def panel_members(array: dict[str, str], members: list[dict[str, str]]
 
 
 def representative_unit(members: list[dict[str, str]]) -> dict[str, str]:
-    """The unit with the largest ``|dev_from_canonical|`` (central one on ties).
+    """Prefer reliable estimates, then the unit with the largest ``|dev_from_canonical|`` (central one on ties).
 
     For a purely canonical array every deviation is ~0 and this returns a central
-    unit; for a shifted or inverted array it returns the most extreme unit, which
+    unit; for a shifted or reverse-oriented array it returns the most extreme unit, which
     is the biologically interesting panel to show.
     """
     ordered = sorted(members, key=lambda unit: int(unit["unit_index"]))
     if not ordered:
         return {}
     middle = (len(ordered) - 1) / 2
-    scored = [(abs(int(unit["dev_from_canonical"])), -abs(index - middle), index)
-              for index, unit in enumerate(ordered)]
-    return ordered[max(scored)[2]]
+    scored = [(unit["len_reliable"] == "True", abs(int(unit["dev_from_canonical"])),
+               -abs(index - middle), index) for index, unit in enumerate(ordered)]
+    return ordered[max(scored)[-1]]
 
 
 def normalise_slice_header(slice_fa: Path, name: str) -> None:
@@ -723,7 +672,7 @@ def make_dotplots(units: list[dict[str, str]], arrays: list[dict[str, str]],
         if not fasta:
             print(f"  [skip] {label}: no FASTA for {tag}", file=sys.stderr)
             continue
-        region = f"{array['contig']}:{array['array_start']}-{array['array_end']}"
+        region = f"{array['contig']}:{int(array['array_start']) + 1}-{array['array_end']}"
         reverse = array["strand"] == "-"
         slug = figure_slug(label, tag)
         slice_fa = tmp_dir / f"{slug}.fa"
@@ -782,7 +731,7 @@ def make_dotplots(units: list[dict[str, str]], arrays: list[dict[str, str]],
             "orientation": "reverse_complement" if reverse else "forward",
             "canonical": kinds.get("Canonical", 0),
             "length_shift": kinds.get("Length shift", 0),
-            "inversion": kinds.get("Inversion", 0),
+            "reverse": kinds.get("Reverse", 0),
             "shown_unit_index": target.get("unit_index", ""),
             "shown_unit_len": target.get("unit_len", ""),
             "shown_unit_dev_bp": target.get("dev_from_canonical", ""),
@@ -849,11 +798,15 @@ def _self_test() -> int:
     check("length-shift pick found", "length_shift" in picks, True)
     check("shifted units counted", picks["length_shift"][3]["Length shift"], 3)
 
-    inverted = [dict(u, strand="-", length_shifted="False",
+    reverse_arrays = [dict(u, strand="-", length_shifted="False",
                      dev_from_canonical="0") for u in units]
-    picks = pick_exemplars(inverted, [dict(base, strand="-")])
-    check("inversion pick found", "inversion" in picks, True)
-    check("inversions counted", picks["inversion"][3]["Inversion"], 3)
+    picks = pick_exemplars(reverse_arrays, [dict(base, strand="-")])
+    check("reverse pick found", "reverse" in picks, True)
+    check("ignore unreliable reverse edge",
+          representative_unit([dict(reverse_arrays[0], len_reliable="True"),
+                               dict(reverse_arrays[1], len_reliable="False", dev_from_canonical="-20000")])["unit_index"],
+          reverse_arrays[0]["unit_index"])
+    check("reverses counted", picks["reverse"][3]["Reverse"], 3)
 
     lo, hi = wilson_ci(28, 62)
     check("wilson 28/62", (round(lo, 3), round(hi, 3)), (0.334, 0.575))
@@ -873,9 +826,8 @@ def _self_test() -> int:
     check("legacy pooled/hifiasm-only duplicate key absent",
           math.isnan(stat_p(synthetic_cnv, "cnv_superpopulation_hifiasm_only",
                             "kruskal_wallis", "diploid_total_cnv")), True)
-    check("all-assigned sensitivity key",
-          stat_p(synthetic_cnv, "cnv_chromosome_all_assigned_sensitivity",
-                 "kruskal_wallis", "array_cnv_all_assigned"), 0.01)
+    check("haploid inference omitted", ("cnv_superpopulation", "kruskal_wallis",
+          "haploid_total_cnv") not in STAT_KEYS, True)
     check("first/interior key",
           stat_p(synthetic_sv, "shift_first_vs_interior_unit",
                  "fisher_exact"), 0.01)

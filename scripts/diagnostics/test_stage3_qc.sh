@@ -13,7 +13,7 @@
 #      are derived from src.config landmarks.  The run must produce the two
 #      shards with exactly the expected status/chr verdicts, and --merge
 #      (redirected with --out-dir) must produce 4 array rows + all 5 CNV scopes.
-#   4. PBS script DRY_RUN: `DRY_RUN=1 TASK_ID=1 bash scripts/03_map_and_qc.pbs`
+#   4. PBS script DRY_RUN: `DRY_RUN=1 FORCE=1 TASK_ID=1 bash scripts/03_map_and_qc.pbs`
 #      must resolve a real task from results/qc/batch_tasks.tsv and print the
 #      plan without running anything (no qsub, no data touched).
 #   5. Optional REAL data check: if RDNA_TEST_PAF is set (or a PAF is left in
@@ -193,7 +193,7 @@ if [ -s "$FIX/$TAG.units.tsv" ] && [ -s "$FIX/$TAG.paf" ]; then
 
     check "array_qc shard rows" "4" \
         "$(awk 'END{print NR-1}' "$FIX/shards/$TAG.array_qc.tsv" 2>/dev/null)"
-    check "cnv shard rows" "10" \
+    check "cnv shard rows" "7" \
         "$(awk 'END{print NR-1}' "$FIX/shards/$TAG.cnv_summary.tsv" 2>/dev/null)"
 
     awk -F'\t' 'NR==1{for(i=1;i<=NF;i++) c[$i]=i; next}
@@ -214,19 +214,16 @@ if [ -s "$FIX/$TAG.units.tsv" ] && [ -s "$FIX/$TAG.paf" ]; then
               $(c["scope"])=="array"{print $(c["contig"])}' \
            "$FIX/shards/$TAG.cnv_summary.tsv" 2>/dev/null | sort -u | paste -sd' ' -)"
 
-    # --merge + --out-dir keeps every output out of results/tables
-    "$PY" -m src.qc_and_assign --merge --shard-dir "$FIX/shards" \
-        --out-dir "$FIX/out" >"$WORK/merge.log" 2>&1
-    check "merge exit" "0" "$?"
-    sed 's/^/    /' "$WORK/merge.log"
-    check "merged array_qc rows" "4" \
-        "$(awk 'END{print NR-1}' "$FIX/out/array_qc.tsv" 2>/dev/null)"
-    check "merged scopes" "array:4 diploid:1 diploid_chr:2 haplotype:1 haplotype_chr:2" \
-        "$(awk -F'\t' 'NR==1{for(i=1;i<=NF;i++) c[$i]=i; next}
-              {n[$(c["scope"])]++} END{for (k in n) print k ":" n[k]}' \
-           "$FIX/out/cnv_summary.tsv" 2>/dev/null | sort | paste -sd' ' -)"
-    check "results/tables/array_qc.tsv" "absent" \
-        "$([ -e results/tables/array_qc.tsv ] && echo present || echo absent)"
+    # A single haplotype cannot be a diploid cohort. Paired merge is
+    # tested by tests/test_cohort.py.
+    printf 'tag\tsample_id\thap\nTESTQC_hap1\tTESTQC\thap1\n' > "$FIX/tasks.tsv"
+    if "$PY" -m src.qc_and_assign --merge --shard-dir "$FIX/shards" \
+        --units "$FIX/$TAG.units.tsv" --tasks "$FIX/tasks.tsv" \
+        --out-dir "$FIX/out" >"$WORK/merge.log" 2>&1; then
+        fail "partial cohort was accepted"
+    else
+        pass "partial cohort rejected"
+    fi
 else
     fail "fixture files missing -- skipping the end-to-end run"
 fi
@@ -234,7 +231,7 @@ fi
 echo
 echo "== 4. PBS script dry run (no qsub, nothing executed) =="
 if [ -s results/qc/batch_tasks.tsv ]; then
-    DRY_RUN=1 TASK_ID=1 bash scripts/03_map_and_qc.pbs >"$WORK/pbs_dry.log" 2>&1
+    DRY_RUN=1 FORCE=1 TASK_ID=1 bash scripts/03_map_and_qc.pbs >"$WORK/pbs_dry.log" 2>&1
     check "03_map_and_qc.pbs DRY_RUN exit" "0" "$?"
     sed 's/^/    /' "$WORK/pbs_dry.log"
     if grep -q 'DRY RUN: would QC+assign' "$WORK/pbs_dry.log"; then

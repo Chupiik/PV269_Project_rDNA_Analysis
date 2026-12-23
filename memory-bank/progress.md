@@ -372,3 +372,36 @@ appends `/rc` and `andro` turns that into a directory path
 4. **Phasing is confounded with assembly method** (8/10 verkko haplotypes are hic). The pooled phasing tests remain for completeness, but hifiasm-only sensitivity rows are provided and figA uses the hifiasm-only Fisher p for trio vs hic.
 5. **Epsilon-squared can be slightly negative** for non-significant Kruskal-Wallis tests; it is now truncated at zero rather than reported as negative variance explained.
 6. **The last-unit `end - start` artifact is real** (65.2 % vs 23.6 % shift rate). A runtime guard makes it impossible to silently pool it with `first_unit`/`interior_unit` if Stage 3 changes its length estimator.
+
+
+## 2026-12-15 — Physical arrays, cohort merge and inference revision
+
+Implemented strand-independent array identities, conservative mixed-array length
+filtering, local CIGAR-based flank checks with an Ambiguous status, validated
+cohort merges and one diploid total per person. Added observed haplotype counts
+to chromosome rows. Paired chromosome comparisons require all four observations.
+Population inference uses hifiasm individuals. Added contig-count, recovery,
+unassigned-fraction and phasing sensitivity summaries and updated Figures A–C.
+
+All five module suites, cohort regression tests, local Stage 3 diagnostic and
+workflow dry runs passed. The preview retains historical chromosome and flank
+information. Revised production QC and optional dotplots remain outstanding.
+No scheduler submissions. See activeContext.md for validation commands.
+
+## 2026-12-15 | Completed cohort and independent flank QC
+
+The user completed the pilot and remaining 461 CIGAR mapping tasks. Keep the
+raw local_flanks_v2 shards unchanged. The production merge is now
+`python3 -m src.merge_cohort`. It validates the shards then separates flank
+recovery from chromosome confidence. Use results/tables and results/figures,
+including the regenerated reverse-orientation dotplot. The review preview and
+older counts are obsolete. No additional cluster work is required for this revision.
+
+The 13,521 arrays include 345 Complete (2,206 units), 13,176 Truncated and
+zero Ambiguous. Chromosome confidence is anchored for 646, tentative for 335
+and unresolved for 12,540. Only 22 Complete have anchored labels. The primary
+chr field excludes tentative calls. Exploratory within-haplotype comparisons
+average differences per person, with and without tentative calls. Neither
+set has BH-significant pairs. Avoid interpreting sparse recovery as absence.
+No scheduler submissions by the agent. Run bash scripts/diagnostics/test_local.sh
+for five module self-tests and nine regression tests.
