@@ -17,7 +17,7 @@
 # time.  On a clean checkout, run `snakemake --until build_batch_tasks` once
 # (documented bootstrap) and re-invoke Snakemake to fan out over all 462 tags.
 #
-# Usage (human; the agent never submits jobs), from any checkout location:
+# Usage, from any checkout location:
 #   export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 #   SMK=/storage/brno2/home/patrik-chupac/miniconda3/envs/verkko_env/bin/snakemake
 #   $SMK -n -p --profile profiles/metacentrum          # inspect the planned rebuild

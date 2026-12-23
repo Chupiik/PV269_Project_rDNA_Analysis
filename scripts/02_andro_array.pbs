@@ -39,7 +39,7 @@
 #   (legacy runs skipped 0-byte files; andro exits 0 when it finds no unit) -- see
 #   src/coords.py Rule 4. It is NOT a failure.
 #
-# SUBMIT (the human runs qsub; the agent never does):
+# SUBMIT:
 #   cd /path/to/Project                               # any checkout
 #   python3 -m src.build_batch_tasks                  # refresh the task table
 #   qsub scripts/02_andro_array.pbs                   # uses #PBS -J 1-462%30

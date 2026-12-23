@@ -1,9 +1,9 @@
-# Reproducible Snakemake workflow (4 stages)
+# Reproducible Snakemake workflow (5 stages)
 
 The whole pipeline is wrapped in `Snakefile` + `config/snakemake.yaml` +
 `profiles/metacentrum/config.yaml`.  The DAG is driven by the Stage 1 task
-table `results/qc/batch_tasks.tsv` (462 tags). Review the dry run before submission.
-The revised workflow invalidates historical QC.
+table `results/qc/batch_tasks.tsv` (462 tags). Always review the dry run before
+submission: a full run submits 924 cluster jobs.
 
 ## 1. Where Snakemake is (checked on `skirit`, 2026-12-12)
 
@@ -26,9 +26,13 @@ python3 -m venv .envs/snakemake
 `workflow.basedir` (the directory containing the `Snakefile` being executed),
 not at the author's checkout.  Clone the repository anywhere and run the
 commands below from that clone's top level; `results/`, `logs/` and `tmp/` are
-resolved inside the clone.  Only external tool installations and the shared
-read-only data directory (`/storage/brno2/home/patrik-chupac/diploma/data`)
-remain absolute.
+resolved inside the clone.  External tool installations and the read-only data
+directory remain absolute. Another user must change `DATA_DIR` and the conda
+paths in `src/config.py`, and `python_bin` in `config/snakemake.yaml`.
+
+**Before any Snakemake command, including a dry run:** `.envs/andro` must exist
+and be built with Python 3.14. It supplies the `KY962518-ROT` reference, which
+is an input of the workflow. See the setup section of the [README](../README.md).
 
 The exact binary/module paths are also recorded in `config/snakemake.yaml`
 under `snakemake:`.
@@ -57,14 +61,16 @@ Stage 5 (local)   structural_variation -> results/structural/* (from Stage 3)
 only small results.  The PBS profile supplies `scratch_local` and the
 walltime/memory limits from `config/snakemake.yaml`.
 
-## 3. Commands (human)
+## 3. Commands
 
 ```bash
 cd /path/to/Project          # the directory containing Snakefile (any clone)
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 SMK=/storage/brno2/home/patrik-chupac/miniconda3/envs/verkko_env/bin/snakemake
 
-# Dry run: must print "Nothing to be done" on the current workspace.
+# Dry run. A clone with a task table plans 930 jobs, 924 of them on the cluster
+# (462 annotate_rdna + 462 map_and_qc). The original workspace also plans all 924
+# cluster jobs, because its outputs predate the tracked inputs (section 4).
 $SMK -n -p --profile profiles/metacentrum
 
 # Clean-checkout bootstrap (only when results/qc/batch_tasks.tsv is absent):
@@ -78,9 +84,6 @@ $SMK --profile profiles/metacentrum
 $SMK --profile profiles/metacentrum dotplots
 ```
 
-**Agent boundary:** the agent never runs these commands without `-n` and never
-runs `qsub`/`qdel`/`qalter`.  The human submits the workflow.
-
 ## 4. Dependency tracking and the historical cohort
 
 The workflow tracks source files, task metadata, references, strand BEDs,
@@ -88,8 +91,9 @@ markers and both per-task QC tables. Scheduled PBS wrappers receive `FORCE=1`
 so their internal skip logic cannot override Snakemake. Both wrappers publish
 data before the success marker. Empty strand passes now produce empty files.
 
-The existing workspace predates local flank QC. A full rebuild can schedule
-462 annotations and 462 mappings. When the original assemblies and annotation
+The original workspace holds complete results, but Snakemake still plans all
+462 annotations and 462 mappings there. Do not start a full run only to
+regenerate the final tables: use the local commands in the README instead. When the original assemblies and annotation
 settings are unchanged, the existing BEDs can be treated as frozen inputs.
 
 ```bash
@@ -126,11 +130,15 @@ grep '/storage/brno2/home/patrik-chupac/PV269/Project/results' /tmp/clone_dryrun
 grep -o '/tmp/Project-clone/results[^ ,]*' /tmp/clone_dryrun.txt | sort -u
 ```
 
-Because the clone has no `results/qc/batch_tasks.tsv`, `TAGS` is empty at parse
-time and the dry run schedules only the 7 local jobs (`build_manifest`,
-`build_batch_tasks`, `parse_bed`, `merge_qc`, `stats_profile`, `plot_figures`,
-`all`).  After the documented `--until build_batch_tasks` bootstrap, re-running
-Snakemake expands the 462 per-tag jobs, all under the clone's `results/`.
+The clone needs `.envs/andro` first (see section 1). Without it, Snakemake stops
+with `MissingInputException` for `KY962518-ROT.fa`.
+
+Because the clone has no `results/qc/batch_tasks.tsv`, no per-tag jobs can be
+planned yet. Run the documented `--until build_batch_tasks` bootstrap, which has
+two local jobs (`build_manifest`, `build_batch_tasks`). A new dry run then plans
+930 jobs: `annotate_rdna` and `map_and_qc` (462 each), and one each of
+`parse_bed`, `merge_qc`, `stats_profile`, `plot_figures`,
+`structural_variation` and `all`.
 
 ## 6. PBS profile
 

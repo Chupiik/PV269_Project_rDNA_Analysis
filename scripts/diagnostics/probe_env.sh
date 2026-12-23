@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # ------------------------------------------------------------------
-# tmp/probe_env.sh  --  READ-ONLY environment & data inventory probe
-# Writes a compact text report to logs/probe_env.txt so the agent can
-# inspect the environment without pulling huge directory listings into
-# the context window.  Does not modify anything outside Project/.
+# probe_env.sh  --  READ-ONLY environment & data inventory probe
+# Writes a compact text report to logs/probe_env.txt instead
+# of printing long directory listings.  Does not modify anything outside Project/.
 # ------------------------------------------------------------------
 set -u
 OUT="$(cd "$(dirname "$0")/.." && pwd)/logs/probe_env.txt"

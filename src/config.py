@@ -1,8 +1,8 @@
 """Project-wide constants for the 45S rDNA characterisation pipeline.
 
 This module is the single source of truth for paths, tool binaries,
-and biological/vocabulary constants. Everything here was verified
-empirically on MetaCentrum on 2026-12-01 (see memory-bank/techContext.md).
+and biological/vocabulary constants. Values were checked on
+MetaCentrum on 2026-12-01.
 
 Import it instead of hard-coding paths in scripts:
 

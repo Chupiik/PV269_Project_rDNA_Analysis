@@ -1,6 +1,5 @@
 # ============================================================================
 # .gitignore — keep the repository lightweight and sequence-data free.
-# Mirrors .clineignore (which shields the LLM context) but is what git obeys.
 # ============================================================================
 
 # ---- Raw sequence data -----------------------------------------------------
@@ -48,6 +47,7 @@ scratch/
 plots/
 *.dotplot*
 *.png
+!docs/images/*.png
 *.pdf
 *.svg
 core.*

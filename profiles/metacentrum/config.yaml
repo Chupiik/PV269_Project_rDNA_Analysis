@@ -1,7 +1,7 @@
 # =============================================================================
 # profiles/metacentrum/config.yaml -- PBS Pro (MetaCentrum) submission profile
 #
-# Used by a human as:
+# Usage:
 #   snakemake --profile profiles/metacentrum -n -p     # dry run (no qsub)
 #   snakemake --profile profiles/metacentrum           # real submission
 #
@@ -32,8 +32,8 @@ cluster: >-
   -l select=1:ncpus={threads}:mem={resources.mem_mb}mb:scratch_local={resources.scratch_mb}mb
   -l walltime={resources.walltime}
 
-# Concurrency cap plus submission/status-check throttling.  The reference
-# profile used 0.1/s; 1/s is the requested rate and still avoids qsub bursts.
+# Concurrency cap plus submission/status-check throttling.  A rate
+# of 1/s avoids qsub bursts.
 # `restart-times` retries jobs whose *execution* failed; qsub_retry.sh handles
 # failures at *submission* time.
 jobs: 100

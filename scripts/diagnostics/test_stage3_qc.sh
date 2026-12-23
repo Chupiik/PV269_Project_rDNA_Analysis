@@ -274,7 +274,7 @@ echo
 echo "=================================================================="
 if [ "$FAILURES" -eq 0 ]; then
     echo " RESULT: ALL CHECKS PASSED -- src/qc_and_assign.py is ready for"
-    echo "         scripts/03_map_and_qc.pbs (the human runs qsub)."
+    echo "         scripts/03_map_and_qc.pbs."
     echo "=================================================================="
     exit 0
 fi

@@ -43,7 +43,7 @@
 #
 #       python3 -m src.qc_and_assign --merge
 #
-# SUBMIT (the human runs qsub; the agent never does):
+# SUBMIT:
 #   cd /path/to/Project                           # any checkout
 #   python3 -m src.parse_bed                      # MUST exist before Stage 3
 #   qsub scripts/03_map_and_qc.pbs                # uses #PBS -J 1-462%20

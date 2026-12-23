@@ -1,6 +1,6 @@
 """Coordinate algebra for merging ``andro`` output (Stage 3/4 rules).
 
-Two rules are encoded here, both learned empirically (see memory-bank):
+Two rules are encoded here, both determined empirically:
 
 Rule 1 -- RC-to-forward conversion
     ``andro`` BED coordinates from a reverse-complemented FASTA are in the RC

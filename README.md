@@ -1,232 +1,193 @@
 # Human 45S rDNA Tandem Repeat Characterization
 
-Copy-number, structural heterogeneity and ancestry stratification of human 45S
-ribosomal DNA repeat arrays in haplotype-resolved diploid assemblies from the
-Human Pangenome Reference Consortium (HPRC).
+How many copies of the 45S ribosomal DNA repeat do human genome assemblies
+contain, and how much do those copies differ? This project measures both in 231
+people from the Human Pangenome Reference Consortium (HPRC).
 
-Semestral project (PV269).
+**Author:** Patrik Chupáč · **Course:** PV269 semestral project ·
+**Slides:** [presentation/45S-rDNA.pptx](presentation/45S-rDNA.pptx)
 
-## Overview
+## Background
 
-The 45S rDNA repeats encode the 18S, 5.8S and 28S ribosomal RNAs. In the human
-genome they form large tandem arrays on the short arms of the five acrocentric
-chromosomes (chr13, chr14, chr15, chr21 and chr22). A canonical repeat unit is
-about 43–45 kb long (reference `KY962518-ROT`, 44,838 bp) and consists of a
-conserved ~13 kb transcribed region (`5'ETS–18S–ITS1–5.8S–ITS2–28S–3'ETS`) and a
-variable ~30 kb intergenic spacer (IGS) that carries most of the length
-polymorphism.
+The 45S rDNA repeat encodes the 18S, 5.8S and 28S ribosomal RNAs. Its copies form
+long tandem arrays on the short arms of five chromosomes: 13, 14, 15, 21 and 22.
+One repeat unit is about 45 kb long. It has a conserved transcribed region
+(~13 kb) and a more variable intergenic spacer (IGS, ~30 kb).
 
-Array copy number and structure vary widely between chromosomes, individuals and
-populations, but the repeats are difficult to assemble and are frequently
-truncated or collapsed. This project uses the `andro` repeat annotator together
-with whole-assembly alignment to characterize, across 231 HPRC individuals
-(462 haplotype assemblies):
+Because the copies are nearly identical, assemblers often break or collapse the
+arrays. The project therefore also checks how much of each array the assembly
+captured. It asks three questions:
 
-- **Copy-number variation (CNV):** repeat counts per chromosome, per haplotype
-  and per diploid individual.
-- **Intra-array structural heterogeneity:** units deviating from the canonical
-  length (candidate contractions and expansions) and mixed-strand candidates.
-- **Chromosome and ancestry stratification:** differences between acrocentric
-  chromosomes and between the AFR, AMR, EAS, EUR and SAS superpopulations.
+1. **Copy number:** how many units are there per haplotype, person and chromosome?
+2. **Structure:** how do units differ in length, spacer sequence and orientation?
+3. **Groups:** do these measures differ between chromosomes or the five
+   superpopulations (AFR, AMR, EAS, EUR and SAS)?
 
-## Data
+## Main results
 
-| Input | Description |
-|---|---|
-| HPRC release 2 assemblies | 231 samples, 462 haplotype FASTAs (~416 GB), two disjoint naming cohorts (`hap1/hap2` and `pat/mat`); `hap1 = pat`, `hap2 = mat` |
-| Assembly metadata | `assemblies_index.csv`, `hprc_release2_sample_metadata.csv`, `cat_v1.3_index.csv` |
-| `KY962518-ROT` | 44,838 bp canonical 45S unit used by `andro` |
-| T2T-CHM13 v2.0 | Chromosome-label donor for assigning contigs to chr13/14/15/21/22 |
+![Copy number per haplotype, per person and in complete arrays](docs/images/copy_number.png)
 
-The source data are read-only and are **not** part of this repository; their
-location is configured in `src/config.py`. Population abbreviations are mapped
-to the five superpopulations in the same file. Raw sequences, alignments and
-annotation files are excluded by `.gitignore`.
+*Assembled copy number by superpopulation, per haplotype (a) and per person (b),
+and in complete arrays with a confident chromosome (c).*
 
-## Pipeline
+- **Copy number varies widely.** The median is 215 assembled copies per person,
+  with a range of 15–445.
+- **Few arrays are fully resolved.** Only 345 of 13,521 arrays (2.6%) have both
+  flanks supported, and only 22 of those have a confident chromosome. This is too
+  few to rank the chromosomes by copy number.
+- **One unit in three has an unusual length.** 17,524 of 50,880 units (34.4%)
+  differ from the 44,838 bp reference by more than 1 kb.
+- **Most spacers contain insertions or deletions.** 31,892 of 35,085 usable
+  spacers (90.9%) have at least one alignment gap of 50 bp or more.
+- **Orientation changes are rare.** Two arrays contain units in both
+  orientations. Neither is a confirmed inversion.
+- **Superpopulations overlap but show some differences.** Copy number differs
+  overall (p = 0.028). After correction, only AMR and EUR differ (medians 202 and
+  254.5, adjusted p = 0.021). The share of units with an unusual length also
+  differs (p = 1.7 × 10⁻⁹).
 
-The analysis is organized as a five-stage Snakemake workflow (`Snakefile`,
-`config/snakemake.yaml`, `profiles/metacentrum/`). All workflow paths are
-anchored at `workflow.basedir`. Run from the checkout root with the site paths configured.
+**Limitations.** These are counts of *assembled* copies. Collapsed or fragmented
+arrays can make them too low, and assembly quality can explain part of the group
+differences. The results are associations and would need read-level validation.
+See the [methods notes](docs/methods.md) for details.
 
-1. **Manifest and task table (local).** Resolve the real assembly file names
-   from the assembly index and build one task per haplotype
-   (`results/qc/manifest.tsv`, `results/qc/batch_tasks.tsv`, 462 tasks).
-2. **rDNA annotation (PBS cluster).** For each haplotype: screen the assembly
-   against `KY962518-ROT` with `minimap2`, merge hits into windows, extract the
-   windows, and annotate them with `andro` in both forward and
-   reverse-complement orientation. Coordinates are converted back to contig
-   space and the two passes are merged with a `strand` column.
-3. **Parsing, chromosome assignment and QC (cluster + local).** Parse the BED
-   output into a unified per-unit table, align contigs to T2T-CHM13
-   (`minimap2 -c -x asm5`) to assign acrocentric chromosomes, and classify every
-   array by its junction coverage.
-4. **Statistics and figures (local).** Copy-number and structural-variant
-   profiling with Kruskal–Wallis, Mann–Whitney U (Benjamini–Hochberg FDR),
-   paired Wilcoxon chromosome comparisons and descriptive contingency tables.
-   Figures cover QC, observed copy counts and intra-array variation.
+## How it works
 
-5. **Sequence-level structural variation (local).** Compare bounded intergenic
-   spacers with KY962518-ROT and examine changes of orientation in the original
-   assembly coordinates. See [Stage 5 methods and limitations](docs/structural.md).
+The analysis is a five-stage Snakemake workflow.
 
-### Why two `andro` passes?
+| Stage | What it does | Runs on |
+|---|---|---|
+| 1. Prepare | Matches metadata to assembly files and creates 462 tasks, one per haplotype | local |
+| 2. Annotate | Finds candidate regions with `minimap2`, then annotates repeat units with `andro` in both orientations | PBS cluster |
+| 3. Check | Groups units into arrays, checks their flanks against T2T-CHM13 and assigns chromosomes | PBS cluster + local |
+| 4. Compare | Runs the copy-number and length statistics and draws the figures | local |
+| 5. Compare sequence | Finds spacer insertions, deletions and orientation changes | local |
 
-`andro` only detects rDNA units in the forward orientation relative to
-`KY962518-ROT`; a reverse-complemented array yields zero rows, even with
-`--partial`. Every window is therefore annotated twice and the results are
-merged with an explicit strand flag. A forward-only run would systematically
-underestimate copy number and obscure orientation changes.
+More detail: [methods notes](docs/methods.md),
+[Stage 5 methods](docs/structural.md), [workflow guide](docs/snakemake.md).
 
-### Array QC
+## Reproducing the analysis
 
-An array is identified by `(tag, contig, array_id)`. Both strands participate
-in the same genomic spacing rule. Mixed arrays retain individual unit orientations.
-Their lengths are excluded from shift tests because anchors change orientation.
+The full analysis needs about 413 GB of assemblies and a PBS Pro cluster. It was
+developed on MetaCentrum. You can run the tests without the data or a cluster.
 
-Stage 3 projects aligned CIGAR blocks to the query regions on either side of the
-array, bounded by adjacent arrays. DJ and PJ must each cover at least 50% of
-the corresponding reference flank on the same chromosome and orientation.
+### 1. Install
 
-- **Complete** passes both checks away from contig edges. Collapse inside the
-  array remains possible.
-- **Truncated** indicates an edge or insufficient evidence for both flanks.
-- **Ambiguous** indicates unresolved base-level flank evidence away from edges.
-- **Chromosome confidence** is assessed independently. The primary `chr` field
-  requires a compatible q-arm anchor. For competing anchors, agreement of the
-  highest summed contig alignment and array overlap labels gives a tentative
-  `chr_candidate` only when there is no recorded flank conflict or multiple
-  flank pair. These signals share alignments and cannot verify each other.
-  Other unassigned calls remain unresolved.
+You need Python 3.14 (tested with 3.14.7), `minimap2` (2.31), `samtools` (1.24) and
+Snakemake 7.32.4.
 
-## Results and limitations
+```bash
+git clone https://github.com/Chupiik/PV269_Project_rDNA_Analysis.git
+cd PV269_Project_rDNA_Analysis
 
-All 462 mapping tasks completed with CIGAR evidence on December 15.
-The local cohort merge applies `independent_flanks_v3` to those saved shards.
-It retains the original classification in `mapping_status` and separates
-flank reasons from `chr_reason`. This recovers 317 additional flank-supported
-arrays. Of the 345 Complete arrays, 22 have anchored chromosome labels,
-40 have tentative labels and 283 remain unresolved.
+# analysis environment
+python3.14 -m venv .envs/analysis
+.envs/analysis/bin/pip install -r requirements.txt
 
-| Cohort measurement | Result |
-|---|---:|
-| Complete arrays / units on these arrays | 345 / 2,206 |
-| Truncated / Ambiguous arrays | 13,176 / 0 |
-| Anchored / tentative / unresolved arrays | 646 / 335 / 12,540 |
-| Annotated units | 50,895 |
-| Physical arrays | 13,521 |
-| Haplotypes / individuals | 462 / 231 |
-| Median assembled counts per haplotype / individual | 109 / 215 |
-| Reverse-oriented units / arrays containing them | 66 / 11 |
-| Mixed-strand candidates | 2 |
-| Length-shifted among retained units | 17,524 / 50,880 (34.44%) |
+# andro environment, which also provides the KY962518-ROT reference
+python3.14 -m venv .envs/andro
+.envs/andro/bin/pip install andro==0.3
 
-Orientation does not establish a biological inversion. Last-unit lengths use
-a different estimator and are reported separately for position comparisons.
-Observed counts can be affected by assembly collapse, fragmentation and
-chromosome assignment.
+source .envs/analysis/bin/activate
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+```
 
-Population inference uses diploid counts and individual shift rates for assigned
-hifiasm samples (225 individuals). The unadjusted population omnibus test for
-diploid counts gives p = 0.028. These are associations, sensitive to assembly
-and sampling differences. Haplotype distributions are descriptive.
+Python 3.14 is required for `.envs/andro` because `src/config.py` looks for the
+reference under `lib/python3.14`. If Snakemake is not installed, see the
+[workflow guide](docs/snakemake.md).
 
-Strict diploid comparisons require both haplotypes for both chromosomes,
-leaving at most six individuals per pair. Exploratory comparisons pair observed
-chromosomes within each haplotype and average those differences per individual.
-Anchored calls give 6–63 individuals per pair. Adding tentative candidates gives
-41–90. Neither analysis detected a pair after BH adjustment within each set of
-ten comparisons. Sparse, selective recovery limits interpretation. Missing assignments are unknown. A zero Complete count
-means no observed array passed QC. Check `n_haplotypes_observed` before using
-`diploid_chr` rows. Coverage metadata were unavailable in the manifest.
-
-### Outputs
-
-The production workflow writes `units_master.tsv`, `array_qc.tsv`,
-`cnv_summary.tsv`, `stats_cnv.tsv`, `stats_sv.tsv` and `stage4_summary.txt`
-under `results/tables/`, with PNG/PDF plots in `results/figures/`.
-The historical `results/review/` preview is obsolete. To test and reproduce
-the final cohort from existing mapping shards locally:
+### 2. Run the tests
 
 ```bash
 bash scripts/diagnostics/test_local.sh
-export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-python3 -m src.merge_cohort
-python3 -m src.stats_profile
-python3 -m src.plot_figures --skip-dotplots
 ```
+
+### 3. Get the data
+
+The data are not part of this repository. Download them from the
+[HPRC release 2](https://humanpangenome.org/hprc-data-release-2/) and arrange them
+like this:
+
+```
+<DATA_DIR>/
+├── assembly/    all assemblies in the index, each HPRC file with its .fai and .gzi
+│                (also chm13v2.0_maskedY_rCRS.fa.PanSN.fa.gz)
+└── metadata/    assemblies_index.csv
+                 hprc_release2_sample_metadata.csv
+```
+
+`assemblies_index.csv` lists the download address of every file, including the
+reference assemblies.
+
+### 4. Set your paths
+
+The committed paths point to the author's MetaCentrum account. Change these:
+
+| Setting | File | Set it to |
+|---|---|---|
+| `DATA_DIR` | `src/config.py` | your data directory |
+| `python_bin` | `config/snakemake.yaml` | absolute path of `.envs/analysis/bin/python` |
+| `MINIMAP2_BIN`, `SAMTOOLS_BIN` | environment variables | absolute paths of the two tools |
+
+Then check the setup:
+
+```bash
+python scripts/diagnostics/validate_config.py
+```
+
+### 5. Run the workflow
+
+```bash
+# create the task table first (local, clean checkout only)
+snakemake --profile profiles/metacentrum --until build_batch_tasks
+
+# preview, then run everything
+snakemake -n --profile profiles/metacentrum
+snakemake --profile profiles/metacentrum
+```
+
+> **Check the preview first.** A full run submits 924 cluster jobs, and Snakemake
+> may plan all of them even where results already exist.
+
+### Rebuild only the final tables and figures
+
+This needs the Stage 1–3 outputs in `results/`, which are not in the repository.
+Stage 5 also needs the assemblies.
+
+```bash
+python -m src.merge_cohort
+python -m src.stats_profile
+python -m src.plot_figures --skip-dotplots
+python -m src.structural
+```
+
+## Outputs
+
+| Location | Contents |
+|---|---|
+| `results/tables/` | `units_master.tsv` (one row per unit), `array_qc.tsv`, `cnv_summary.tsv`, `stats_cnv.tsv`, `stats_sv.tsv`, `stage4_summary.txt` |
+| `results/figures/` | Assembly QC, copy-number and unit-length figures (PNG and PDF) |
+| `results/structural/` | Spacer insertions and deletions, orientation changes, figures and `summary.txt` |
 
 ## Repository layout
 
 ```
-Snakefile, config/, profiles/   Snakemake workflow and PBS profile
-scripts/                        PBS job scripts and diagnostic/test scripts
-src/                            configuration, coordinate handling, parsing,
-                                QC, statistics and plotting code
-docs/                           workflow documentation
-notebooks/                      exploratory analysis
-results/                        generated tables, figures and QC (git-ignored)
-logs/, tmp/                     runtime logs and scratch (git-ignored)
-.envs/                          local tool environments (git-ignored)
+Snakefile        workflow definition
+config/          workflow settings and cluster resources
+profiles/        PBS submission profile
+src/             Python analysis code
+scripts/         cluster job scripts, setup checks and diagnostics
+tests/           unit tests
+docs/            methods, workflow guide and README figure
+presentation/    project slides
+results/         generated outputs (not in the repository)
 ```
 
-## Reproducing the analysis
+## References
 
-Requirements:
-
-- Python 3.14.7 with the analysis packages pinned in `requirements.txt`
-- `andro` 0.3 in a project-local virtual environment (`.envs/andro`)
-- `minimap2` (configured module 2.22), `bedtools` and `samtools`
-- Snakemake 7.32.4 (or the 6.15.1 cluster module)
-- PBS Pro for the two cluster stages; `src/config.py` and
-  `config/snakemake.yaml` hold the site-specific tool and data paths
-
-Setup and validation:
-
-```bash
-cd /path/to/Project
-
-# andro and its dependencies
-python3 -m venv .envs/andro
-.envs/andro/bin/pip install andro==0.3
-export ANDRO_BIN=$PWD/.envs/andro/bin/andro
-
-# single-threaded BLAS (required on the login node)
-export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
-
-# check configuration and run read-only environment probes
-python3 scripts/diagnostics/validate_config.py
-bash scripts/diagnostics/probe_env.sh
-bash scripts/diagnostics/probe_tools.sh
-bash scripts/diagnostics/probe_inventory.sh
-
-# regression test of andro on synthetic input
-bash scripts/diagnostics/andro_smoke.sh
-```
-
-Running the workflow:
-
-```bash
-SMK=/path/to/snakemake        # e.g. .../envs/verkko_env/bin/snakemake (7.32.4)
-
-$SMK -n -p --profile profiles/metacentrum     # dry run
-
-# clean checkout only: build the task table, then re-invoke to expand 462 jobs
-$SMK --profile profiles/metacentrum --until build_batch_tasks
-
-$SMK --profile profiles/metacentrum           # run all missing stages
-$SMK --profile profiles/metacentrum dotplots  # optional representative dotplots
-```
-
-The default workflow tracks both strand BEDs, markers, QC shards, scripts
-and reference inputs. Legacy annotations can be used as frozen inputs with
-`--config reuse_beds=true` after confirming the original assembly and reference
-provenance. This mode checks marker identities, success, file sizes and parsed counts.
-See [workflow documentation](docs/snakemake.md) before scheduling a rebuild.
-
-The bundled KY962518-ROT FASTA has SHA-256
-`9223429b8499582253bbb197c159ea96409be11c2c10d4dc79ff141910591a77`.
-External assembly files are read-only and distributed separately.
-
-Read-level estimation, methylation, de novo assembly, non-human organisms and
-fine IGS sub-repeat mapping are out of scope.
+- **HPRC:** Liao et al. (2023), [A draft human pangenome reference](https://doi.org/10.1038/s41586-023-05896-x)
+- **T2T-CHM13:** Nurk et al. (2022), [The complete sequence of a human genome](https://doi.org/10.1126/science.abj6987)
+- **minimap2:** Li (2018), [Minimap2: pairwise alignment for nucleotide sequences](https://doi.org/10.1093/bioinformatics/bty191)
+- **Snakemake:** Mölder et al. (2021), [Sustainable data analysis with Snakemake](https://doi.org/10.12688/f1000research.29032.2)
+- **andro:** [github.com/dmelkovic/andro](https://github.com/dmelkovic/andro)
+- **45S reference unit:** GenBank [KY962518](https://www.ncbi.nlm.nih.gov/nuccore/KY962518)
